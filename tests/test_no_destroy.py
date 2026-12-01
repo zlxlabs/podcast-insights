@@ -1,4 +1,4 @@
-"""步骤 1、3 落盘保护：真实入口只使用临时产物与本地输入。"""
+"""步骤 1、2、3 落盘保护：只使用临时产物与本地输入。"""
 import importlib.util
 import io
 import json
@@ -22,7 +22,7 @@ def project(tmp_path):
     """复制实际脚本，隔离 .env、配置和全部产物。"""
     scripts = tmp_path / "pipeline"
     scripts.mkdir()
-    for name in ("_common.py", "1_fetch_episodes.py", "3_fetch_calibrated.py"):
+    for name in ("_common.py", "1_fetch_episodes.py", "2_submit_transcribe.py", "3_fetch_calibrated.py"):
         shutil.copyfile(PIPELINE / name, scripts / name)
     config = tmp_path / "config"
     config.mkdir()
@@ -109,15 +109,35 @@ def test_public_creates_missing_episodes(project, public_page):
     }]
 
 
-@pytest.mark.parametrize("sync_fails", [True, False], ids=["sync-fails", "sync-ok"])
-def test_transcript_publishes_only_after_fsync(project, monkeypatch, sync_fails):
-    """同步时旧稿仍可读，失败保留旧稿且清理临时文件，成功发布新稿。"""
+@pytest.fixture
+def isolated_scripts(project, monkeypatch):
+    """在进程内运行脚本时，同样从临时项目加载共享模块。"""
     root, data = project
     spec = importlib.util.spec_from_file_location("_common", root / "pipeline" / "_common.py")
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
     monkeypatch.setitem(sys.modules, "_common", common)
     monkeypatch.setenv("PODCAST", "stub")
+    return root / "pipeline", data
+
+
+def test_submit_state_does_not_reuse_fixed_temp(isolated_scripts):
+    """状态写入发布正确的 UTF-8 字节，不抢占旧实现的固定临时路径。"""
+    scripts, data = isolated_scripts
+    step = runpy.run_path(str(scripts / "2_submit_transcribe.py"))
+    target = data / "state" / "submit_state.json"
+    stale = target.with_suffix(".json.tmp")
+    stale.write_bytes(b"another write")
+    step["save_state"]({"fixture": {"title": "新集"}})
+    assert target.read_bytes() == '{\n  "fixture": {\n    "title": "新集"\n  }\n}'.encode()
+    assert stale.read_bytes() == b"another write"
+    assert set(target.parent.iterdir()) == {target, stale}
+
+
+@pytest.mark.parametrize("sync_fails", [True, False], ids=["sync-fails", "sync-ok"])
+def test_transcript_publishes_only_after_fsync(isolated_scripts, monkeypatch, sync_fails):
+    """同步时旧稿仍可读，失败保留旧稿且清理临时文件，成功发布新稿。"""
+    scripts, data = isolated_scripts
     monkeypatch.setenv("VIEW_API_BASE", "http://127.0.0.1")
     (data / "episodes" / "view_urls.json").write_text(
         '[{"title": "VOL.1 demo", "view_url": "http://127.0.0.1/view/new"}]', encoding="utf-8")
@@ -145,7 +165,7 @@ def test_transcript_publishes_only_after_fsync(project, monkeypatch, sync_fails)
         sync(fd)
 
     monkeypatch.setattr(os, "fsync", observe_sync)
-    script = root / "pipeline" / "3_fetch_calibrated.py"
+    script = scripts / "3_fetch_calibrated.py"
     if sync_fails:
         with pytest.raises(OSError) as raised:
             runpy.run_path(str(script), run_name="__main__")
