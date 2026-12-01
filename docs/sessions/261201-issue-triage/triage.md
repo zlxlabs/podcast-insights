@@ -153,5 +153,11 @@
 
 （收尾时补全；以下为过程中即时记录。）
 
+- **主脑验红口径漏洞**：mindHarness PR #59 主脑把生产文件换回基线跑新测试得「2 条全红」即判有效，未看红在哪——实际红在新增函数 `AttributeError`，未走到原缺陷；由 codex 终审识破。此后验红须核对失败点是原缺陷断言，而非导入/属性错误。
+- **卡面前提未证即派**：wecom 32-4 卡把「空 secret 鉴权失效」推论写成修法前提，未先核基线启动分支（空 secret 本不启 webhook），致 PR #36 方向错误被关闭。
+- **安全类卡面措辞**：以攻击者视角描述 HMAC 空密钥的卡面触发 codex-pi-sol `cyber_policy` 拒答；改防御性措辞后通过。
+- **resume 禁用期**：agent-config#8627 archive 锁 P0 期间 resume 被盯守停掉 2 次，返修改为「接续新卡 + 新 PR 取代原 PR」。
+- **封账失败**：TaoSheng 卡 `seal_failed` / `seal_version_conflict`，collect 重跑仍失败，验收以 git 为准。
+
 - **终审误降级（已纠正）**：12-01 podcast PR #8 终审时 codex / codex-pi / codex-pi-sol 均预检 `gated_7d`，主脑把终审降到 cursor-pi 只读（dispatch 见 notes）。盯守纠偏：简报允许降级的只有「安全过滤拒审」或「原生 codex 不支持只读档」两种情形，池满不算；池满系 agent-config#8627（封账锁排队占名额），修复 #8718 合并中。处置：终审改为排队等原生 `--executor codex`（default 执行档 + 卡面「禁止改仓」）；cursor-pi 已出的结论只作参考，**合并前补原生 codex 终审**，以 codex 结论为准。实现卡池满走 `--class big` 不变。
 
