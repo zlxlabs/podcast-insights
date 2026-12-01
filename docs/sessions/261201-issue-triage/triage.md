@@ -29,15 +29,15 @@
 
 | 卡 | 覆盖 | 文件 | 依赖 | 验收判据 |
 |---|---|---|---|---|
-| PCI-1 不毁已有数据（**在途**） | #6（=#4 C1、C6） | `_common.py` 1/2/3 步脚本 | 无 | 损坏 episodes.json → 非零退出且文件逐字节不变；写中途失败原稿不变、无残留临时文件 |
+| PCI-1 不毁已有数据（**已验收，PR #8 待用户网页合并**） | #6（=#4 C1、C6） | `_common.py` 1/2/3 步脚本 | 无 | 损坏 episodes.json → 非零退出且文件逐字节不变；写中途失败原稿不变、无残留临时文件 |
 | PCI-2 抽取断点绑定输入指纹 | #4 C9 | `pipeline/5_extract.workflow.js` | 无 | 换掉/截短转录稿后重跑必重算 |
 | PCI-3 步骤 2 终态与投影 | #4 C3、C7、C8，#5 F3 | `pipeline/2_submit_transcribe.py` | PCI-1 合并（同文件） | 全 success 删投影重跑可重建；队头失败有上限且不堵后续；受理前落 submitting |
 | PCI-4 步骤 6 发布完整快照 | #4 C4、C2，#5 F5、F6 | `pipeline/6_aggregate.py`、新测试 | PCI-1 合并（复用原子写 helper） | 按清单全集计算，缺输入即失败不覆盖；`items` 契约测试走真实 main |
 | PCI-5 单一 `.env` 加载点 | #5 F1、F4、F7 | `_common.py`、README、`.env.example` | PCI-1、PCI-3 合并 | 步骤 4/6/7/8 读到 `.env` 的 PODCAST；dotenv 缺失直接失败 |
 | PCI-6 校对 workflow 参数化 | #5 F2 | `pipeline/8_proofread.workflow.js` | 无 | 无 234/feihua 字面量，集数取 config |
-| PCI-7 步骤 3 已存在即跳过 | #4 C5 | `pipeline/3_fetch_calibrated.py` | PCI-1 合并 | 重跑不冲掉归一化结果 |
+| PCI-7 步骤 3 已存在即跳过 + 写失败记账 | #4 C5；PR #8 终审 P2（步骤 3 落盘失败中止整批，违批处理规则） | `pipeline/3_fetch_calibrated.py` | PCI-1 合并 | 重跑不冲掉归一化结果；单集落盘失败记 failed、后续集继续、最终非零退出 |
 
-子 issue：#6（PCI-1）。其余卡拆卡时再按卡建子 issue。#4、#5 在全部条目落地后由主脑带证据关闭。本仓无 CI，「全绿」= 本地 `python3 -m pytest -q` + Codex 终审；手工部署，全绿即合并。
+子 issue：#6（PCI-1）。其余卡拆卡时再按卡建子 issue。#4、#5 在全部条目落地后由主脑带证据关闭。本仓无 CI，「全绿」= 本地 `python3 -m pytest -q` + Codex 终审；手工部署。**合并闸要求 `gate / gate` 检查，本仓无 CI 永不出现，闸规定「CI 未就绪不接受授权放行」→ 本仓 PR 只能由用户在 GitHub 网页合并**（见第八节）。
 
 ---
 
@@ -118,7 +118,7 @@
 
 ## 六、合集滚动队列（在途实现卡上限：冲线期 4，12-02 07:30 后 2）
 
-在途：HE-1 凭据闸（HE#26）、IMF-1 聚合身份（imflow#19）、TS-1 播放隐私（TaoSheng#17）、PCI-1 不毁数据（podcast#6）。
+首批：HE-1（PR #28 已验收，排队原生 codex 终审）、IMF-1（PR #21 已验收，排队原生 codex 终审）、TS-1（在途）、PCI-1（PR #8 已验收、codex 终审 PASS）。补位在途：WGH-1、MH-1、RDR-1。
 
 补位顺序（空一个补一个；同风险先手工部署仓）：
 1. WGH-1 relay 缺 secret 启动即拒（#32 子单）
@@ -147,7 +147,11 @@
 
 | 仓 | PR | head SHA | 事项 | 风险一句话 |
 |---|---|---|---|---|
+| podcast-insights | #8 | 6729b96d1b4d9007b7ef5e4e20896f2df18524c0 | 请用户在 GitHub 网页合并（本仓无 CI，合并闸不放行主脑） | 低：本地 76 passed、基线验红 5F、原生 codex 终审 PASS；手工部署，合并不上线 |
 
 ## 九、流程摩擦记录
 
-（收尾时填写。）
+（收尾时补全；以下为过程中即时记录。）
+
+- **终审误降级（已纠正）**：12-01 podcast PR #8 终审时 codex / codex-pi / codex-pi-sol 均预检 `gated_7d`，主脑把终审降到 cursor-pi 只读（dispatch 见 notes）。盯守纠偏：简报允许降级的只有「安全过滤拒审」或「原生 codex 不支持只读档」两种情形，池满不算；池满系 agent-config#8627（封账锁排队占名额），修复 #8718 合并中。处置：终审改为排队等原生 `--executor codex`（default 执行档 + 卡面「禁止改仓」）；cursor-pi 已出的结论只作参考，**合并前补原生 codex 终审**，以 codex 结论为准。实现卡池满走 `--class big` 不变。
+
