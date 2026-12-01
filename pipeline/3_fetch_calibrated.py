@@ -68,15 +68,16 @@ def main():
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
         try:
             code, text = fetch_calibrated(token_from_url(view_url))
+        except Exception as e:
+            fail.append((fpath.name, repr(e)[:80]))
+        else:
             if code != 200 or not text.strip():
                 fail.append((fpath.name, f"code={code} len={len(text)}"))
                 continue
-            fpath.write_text(text, encoding="utf-8")
+            C.atomic_write_text(fpath, text)
             ok += 1
             if i % 20 == 0:
                 print(f"  {i}/{len(rows)} ... {fpath.name}")
-        except Exception as e:
-            fail.append((fpath.name, repr(e)[:80]))
         time.sleep(0.2)
     print(f"[done] saved={ok} failed={len(fail)} -> {OUT_DIR}")
     for f in fail[:20]:

@@ -1,17 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""podcast-insights 流水线共享工具：配置加载 + 数据目录解析 + .env 读取。
+"""podcast-insights 流水线共享工具：配置加载 + 数据目录解析 + .env 读取 + 原子写入。
 
 多播客设计：每个播客一份 config/<key>.json，数据落在 data/<key>/ 下。
 默认处理 PODCAST 环境变量指定的播客（缺省 feihua）。
 """
 import json
 import os
+import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = PROJECT_ROOT / "config"
 DATA_ROOT = PROJECT_ROOT / "data"
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """写入并同步同目录的临时 UTF-8 文件，再原子替换目标。"""
+    fd, tmp = tempfile.mkstemp(prefix=".atomic-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def load_dotenv() -> None:

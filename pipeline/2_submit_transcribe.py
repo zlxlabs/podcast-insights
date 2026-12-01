@@ -82,9 +82,7 @@ def load(path, default):
 
 
 def save_state(state):
-    tmp = str(STATE) + ".tmp"
-    json.dump(state, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    os.replace(tmp, STATE)
+    C.atomic_write_text(STATE, json.dumps(state, ensure_ascii=False, indent=2))
 
 
 def submit(ep):
