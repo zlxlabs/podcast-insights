@@ -305,41 +305,85 @@ def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fr
 
 
 @pytest.mark.parametrize("vol", [232])
-def test_consecutive_reextracts_preserve_episode_232_proofread(extract, scripts, vol):
+@pytest.mark.parametrize("second_fragment", ["interior", "extended", "overlap_only", "overlap_ambiguous"])
+def test_consecutive_reextracts_preserve_episode_232_proofread(extract, scripts, vol, second_fragment):
     transcript, out, command = extract
     out.write_bytes((ROOT / f"data/feihua/extracted/{vol}.json").read_bytes())
     release = json.loads(out.read_bytes())
     legacy = next(item for item in release["place"] if item["name"] == "沪西鳝筒面")
     long_quote = legacy["quote"]
-    first, second = EPISODE_232_PREFIX, EPISODE_232_INTERIOR
-    assert len(long_quote) == 59 and len(first) == len(second) == 21
-    assert first in long_quote and second in long_quote and first not in second and second not in first
+    first = EPISODE_232_PREFIX
+    lead = "这碗面真的好吃，我还算过次数。"
+    speech = lead + long_quote
+    assert len(long_quote) == 59 and len(first) == 21 and long_quote.startswith(first)
+    if second_fragment == "interior":
+        second = EPISODE_232_INTERIOR
+        assert len(second) == 21 and second in long_quote and first not in second
+    elif second_fragment == "extended":
+        second = lead + first
+        assert len(second) == 36 and second not in long_quote and long_quote not in second
+    else:
+        second = lead + first[:15]
+        assert second not in long_quote and long_quote not in second
+        assert first not in second and second not in first
     env = {**os.environ, "PODCAST": "feihua", "TOTAL": str(vol)}
 
     # 第二轮直接消费第一轮发布；两轮草稿名称都不能靠名称匹配校对记录。
     for revision, (quote, variant) in enumerate([
         (first, "沪西老弄堂面馆"), (second, "沪西鳝丝面馆"),
     ], start=1):
-        transcript.write_text(f"肥杰：{long_quote}\n惠子：第 {revision} 版转录。\n", encoding="utf-8")
+        transcript.write_text(f"肥杰：{speech}\n惠子：第 {revision} 版转录。\n", encoding="utf-8")
+        previous = out.read_bytes()
         stage = _stage(transcript, command)
         candidate = {"name": variant, "quote": quote, "name_corrected": False}
         fresh = {"episode": release["episode"], "place": [candidate], "product": [], "media": []}
-        (stage / "result.json").write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+        ambiguous = revision == 2 and second_fragment == "overlap_ambiguous"
+        if ambiguous:
+            fresh["place"].append({**candidate, "name": "另一家面馆", "quote": first})
+        draft = stage / "result.json"
+        draft_bytes = json.dumps(fresh, ensure_ascii=False).encode("utf-8")
+        draft.write_bytes(draft_bytes)
         published = _run(command, stage)
+        if ambiguous:
+            assert published.returncode != 0 and "OK" not in published.stdout
+            assert "EXTRACT_PROOFREAD_AMBIGUOUS vol=232 id=232-place-0" in published.stderr
+            assert out.read_bytes() == previous
+            assert draft.read_bytes() == draft_bytes
+            return
         assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
 
         publication = json.loads(out.read_bytes())
         assert publication["transcript_sha256"] == _sha(transcript)
         item, = publication["place"]
-        assert {key: item.get(key) for key in ("name", "name_original", "name_corrected", "quote")} == {
-            "name": "沪西鳝筒面", "name_original": "沪西老弄堂（陕西南路新店）",
-            "name_corrected": True, "quote": quote,
-        }, f"第 {revision} 轮发布"
+        assert item == {**candidate, "name": "沪西鳝筒面", "name_original": "沪西老弄堂（陕西南路新店）",
+                        "name_corrected": True, "quote_original": long_quote}, f"第 {revision} 轮发布"
         row, = _aggregate(scripts, out, env)
         assert (row["id"], row["name"], row["item"], row["quote_unverified"]) == (
             "232-place-0", "沪西鳝筒面", item, False,
         ), f"第 {revision} 轮聚合"
-    assert item["quote_original"] == long_quote
+
+
+@pytest.mark.parametrize(("original", "current", "fragment"), [
+    pytest.param("汤底浓郁", "汤底浓郁，吃完还想再去", "这碗面的汤底浓郁", id="reverse_containment"),
+    pytest.param("这碗面的汤底很浓郁，拌面特别香，还想再来。",
+                 "今天就推荐这家面馆，这碗面的汤底很浓郁，拌面特别香", "今天就推荐这家面馆",
+                 id="current_anchor_only"),
+])
+def test_reextract_uses_either_quote_anchor(extract, scripts, original, current, fragment):
+    transcript, out, command = extract
+    transcript.write_text(f"肥杰：{fragment}\n", encoding="utf-8")
+    corrected = {"name": "威皇", "name_original": "微煌", "name_corrected": True, "quote": current,
+                 "quote_original": original}
+    out.write_text(json.dumps({**_result("旧发布"), "place": [corrected]}, ensure_ascii=False), encoding="utf-8")
+    stage = _stage(transcript, command)
+    fresh = {**_result("新抽取"), "place": [{"name": "威煌餐馆", "quote": fragment}]}
+    (stage / "result.json").write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+
+    published = _run(command, stage)
+    assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+    assert json.loads(out.read_bytes()) == {
+        **fresh, "place": [{**corrected, "quote": fragment}], "transcript_sha256": _sha(transcript),
+    }
 
 
 @pytest.mark.parametrize("quote_elsewhere", [True, False])

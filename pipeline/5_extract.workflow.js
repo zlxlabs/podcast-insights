@@ -49,6 +49,18 @@ def load_result(path):
     return result
 
 
+def compatible_quote(fragment, anchor):
+    if fragment == anchor:
+        return bool(fragment)
+    if not 0 < len(fragment) <= 50 or not anchor:
+        return False
+    if fragment in anchor or anchor in fragment:
+        return True
+    # 只需查恰含 15 个非空白字符的最短窗口；窗口内部仍要求逐字相同。
+    nonblank = [i for i, char in enumerate(fragment) if not char.isspace()]
+    return any(fragment[start:end + 1] in anchor for start, end in zip(nonblank, nonblank[14:]))
+
+
 def reapply_proofread(result, out, previous):
     ledger = out.parents[1] / "corrections_applied.json"
     try:
@@ -72,13 +84,16 @@ def reapply_proofread(result, out, previous):
         vol = int(out.stem)
         records = {}
         for cat, idx, item in corrected:
-            anchor = item.get("quote_original") or item.get("quote") or ""
+            quote = item.get("quote") or ""
+            anchor = item.get("quote_original") or quote
             record = (cat, item["name_original"], item[NAME_KEY[cat]], anchor)
-            records.setdefault(record, f"{vol}-{cat}-{idx}")
+            _, anchors = records.setdefault(record, (f"{vol}-{cat}-{idx}", {anchor}))
+            if quote:
+                anchors.add(quote)
 
         # 先在未修改的 draft 上定位，避免一次改名改变后续校对的候选。
         replays = {}
-        for (cat, old, new, anchor), cid in records.items():
+        for (cat, old, new, anchor), (cid, anchors) in records.items():
             key = NAME_KEY[cat]
             named = [i for i, item in enumerate(result[cat]) if item.get(key) in (old, new)]
             quoted = []
@@ -86,7 +101,7 @@ def reapply_proofread(result, out, previous):
                 # 查整个类别，不能让唯一的名称候选掩盖指向别处的引文。
                 for i, item in enumerate(result[cat]):
                     fragment = item.get("quote") or ""
-                    if fragment == anchor or (0 < len(fragment) <= 50 and fragment in anchor):
+                    if any(compatible_quote(fragment, evidence) for evidence in anchors):
                         quoted.append(i)
             if len(quoted) == 1 and named and quoted[0] not in named:
                 raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
