@@ -47,7 +47,7 @@ def load_result(path):
     return result
 
 
-def reapply_proofread(result, out):
+def reapply_proofread(result, out, previous):
     ledger = out.parents[1] / "corrections_applied.json"
     try:
         try:
@@ -57,25 +57,46 @@ def reapply_proofread(result, out):
         if not isinstance(raw, list):
             raise ValueError(f"expected a corrections array: {ledger}")
         sys.path.insert(0, str(ledger.parents[2] / "pipeline"))
-        from _proofread import NAME_KEY, apply_corrections, parse_corrections, parse_id
+        from _proofread import NAME_KEY, parse_corrections, parse_id
 
         corrections = parse_corrections(raw)
         if len(corrections) != len(raw):
             raise ValueError(f"invalid applied correction: {ledger}")
         vol = int(out.stem)
-        apply_corrections({vol: result}, corrections)
-        # 抽取也会自行纠错；同一 ID 已是正名时仍应保留原名。
+        # 先在未修改的 draft 上定位，避免一次改名改变后续校对的候选。
+        replays = {}
         for c in corrections:
             loc = parse_id(c["id"])
             if not loc or loc[0] != vol:
                 continue
-            _, cat, idx = loc
-            if idx >= len(result[cat]):
+            _, cat, _ = loc
+            key = NAME_KEY[cat]
+            old, new = c["old_name"], c["new_name"]
+            matches = [i for i, item in enumerate(result[cat]) if item.get(key) in (old, new)]
+            if len(matches) > 1:
+                # 台账下标会过期，从上次发布的校对字段找回原引文，不用旧下标打破平局。
+                prior = [item for item in previous.get(cat, [])
+                         if item.get(key) == new and item.get("name_original") == old]
+                if len(prior) == 1 and (quote := prior[0].get("quote")):
+                    quoted = [i for i in matches if result[cat][i].get("quote") == quote]
+                    if quoted:
+                        matches = quoted
+            if not matches:
                 continue
+            target = (cat, matches[0])
+            if len(matches) > 1 or target in replays:
+                raise ValueError(f"EXTRACT_PROOFREAD_AMBIGUOUS vol={out.stem} id={c['id']}")
+            replays[target] = c
+
+        for (cat, idx), c in replays.items():
             item = result[cat][idx]
-            if item.get(NAME_KEY[cat]) == c["new_name"]:
+            key = NAME_KEY[cat]
+            if item.get(key) == c["old_name"]:
+                item["name_original"] = c["old_name"]
+            else:  # 抽取已自行纠错，仍需保留原名。
                 item.setdefault("name_original", c["old_name"])
-                item["name_corrected"] = True
+            item[key] = c["new_name"]
+            item["name_corrected"] = True
     except Exception:
         print(f"EXTRACT_PROOFREAD_REAPPLY_FAILED vol={out.stem}", file=sys.stderr)
         raise
@@ -89,13 +110,14 @@ content = sources[0].read_bytes()
 fingerprint = hashlib.sha256(content).hexdigest()
 mismatch = f"EXTRACT_FINGERPRINT_MISMATCH vol={out.stem}"
 
+try:
+    previous = load_result(out)
+except FileNotFoundError:
+    previous = None
+except ValueError:
+    previous = {}
+
 if len(sys.argv) == 3:
-    try:
-        previous = load_result(out)
-    except FileNotFoundError:
-        previous = None
-    except ValueError:
-        previous = {}
     if previous is not None:
         if previous.get("transcript_sha256") == fingerprint:
             print("VALID")
@@ -112,7 +134,7 @@ else:
         sys.exit(f"{mismatch}: transcript changed during extraction")
     draft = stage / "result.json"
     result = load_result(draft)
-    reapply_proofread(result, out)
+    reapply_proofread(result, out, previous or {})
     result["transcript_sha256"] = fingerprint
     draft.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     draft.replace(out)
@@ -155,7 +177,7 @@ const RULES = (vol) => {
 第2步：用 Write 把 JSON 写到暂存目录下的 result.json，不要直接写 ${out}。
 - UTF-8，缩进2，中文不要转义成 \\uXXXX。
 - 【JSON 合法性，必须遵守】必须是严格合法 JSON。任何字符串值内部若出现引号，一律改用中文引号「」或『』，绝对禁止裸 ASCII 双引号 "。
-- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED 则附上该标记），不要直接覆盖输出。
+- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED 或 EXTRACT_PROOFREAD_AMBIGUOUS 则附上对应标记），不要直接覆盖输出。
 
 只有打印 OK 才报告成功，返回一行纯文本：vol=${vol} place=<数量> product=<数量> media=<数量>（第0步如有指纹不符则附上 EXTRACT_FINGERPRINT_MISMATCH）`
 }
