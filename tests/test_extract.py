@@ -18,28 +18,47 @@ MISMATCH = "EXTRACT_FINGERPRINT_MISMATCH vol=001"
 
 
 @pytest.fixture
-def extract(tmp_path):
+def vol():
+    return 1
+
+
+@pytest.fixture
+def extract(tmp_path, vol):
     base = tmp_path / "data/feihua"
-    transcript = base / "transcripts/001_本集.txt"
+    transcript = base / f"transcripts/{vol:03d}_本集.txt"
     transcript.parent.mkdir(parents=True)
     transcript.write_text("肥杰：推荐喜顶。\n惠子：同意。\n", encoding="utf-8")
-    out = base / "extracted/001.json"
+    out = base / f"extracted/{vol:03d}.json"
     out.parent.mkdir()
     node = """
 const source = require('node:fs').readFileSync(process.argv[1], 'utf8')
 const run = new (Object.getPrototypeOf(async function () {}).constructor)(
   'args', 'phase', 'parallel', 'agent', source.replace('export const meta', 'const meta'))
-run({ baseDir: process.argv[2], vols: [1] }, () => {},
+run({ baseDir: process.argv[2], vols: [Number(process.argv[3])] }, () => {},
     tasks => Promise.all(tasks.map(task => task())), prompt => prompt)
   .then(prompts => console.log(JSON.stringify(prompts)))
 """
     prompts = subprocess.run(
-        ["node", "-e", node, str(WORKFLOW), str(base)],
+        ["node", "-e", node, str(WORKFLOW), str(base), str(vol)],
         check=True, capture_output=True, text=True,
     )
     prompt, = json.loads(prompts.stdout)
     command = prompt.split("用 Bash 运行：\n  ", 1)[1].split("\n如果输出 VALID", 1)[0]
     return transcript, out, command
+
+
+@pytest.fixture
+def scripts(tmp_path):
+    scripts = tmp_path / "pipeline"
+    shutil.copytree(ROOT / "pipeline", scripts)
+    shutil.copytree(ROOT / "config", tmp_path / "config")
+    return scripts
+
+
+def _aggregate(scripts, out, env):
+    subprocess.run([sys.executable, str(scripts / "6_aggregate.py")],
+                   env=env, check=True, capture_output=True, text=True)
+    return json.loads((out.parents[1] / "recommendations_all.json").read_bytes())["items"]
 
 
 def _run(command, stage=None):
@@ -59,7 +78,8 @@ def _result(title):
 def _stage(transcript, command):
     preflight = _run(command)
     lines = preflight.stdout.splitlines()
-    assert lines[:1] == [MISMATCH], preflight
+    vol = transcript.name.split("_", 1)[0]
+    assert lines[:1] == [f"EXTRACT_FINGERPRINT_MISMATCH vol={vol}"], preflight
     assert preflight.returncode == 0, preflight.stderr
     stage = Path(lines[1])
     assert (stage / "transcript.txt").read_bytes() == transcript.read_bytes()
@@ -130,11 +150,8 @@ def test_invalid_or_legacy_output_is_rebuilt(extract, old_output):
     ("transcript_changed", "ambiguous"),
     ("transcript_changed", "collision"),
 ])
-def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monkeypatch, trigger, layout):
+def test_reextract_preserves_proofread_through_aggregate(extract, scripts, tmp_path, monkeypatch, trigger, layout):
     transcript, out, command = extract
-    scripts = tmp_path / "pipeline"
-    shutil.copytree(ROOT / "pipeline", scripts)
-    shutil.copytree(ROOT / "config", tmp_path / "config")
     monkeypatch.chdir(tmp_path.parent)  # Bash 不必从 workflow 的仓库根目录启动
     env = {**os.environ, "PODCAST": "feihua", "TOTAL": "1"}
     variant = layout in ("variant", "variant_ambiguous")
@@ -226,15 +243,120 @@ def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monk
             for item in publication["place"]] == expected_places
     assert _run(command).stdout == "VALID\n"
 
-    subprocess.run([sys.executable, str(scripts / "6_aggregate.py")],
-                   env=env, check=True, capture_output=True, text=True)
-    rows = json.loads((out.parents[1] / "recommendations_all.json").read_bytes())["items"]
+    rows = _aggregate(scripts, out, env)
     assert {row["id"]: (row["name"], row["item"].get("name_original"),
                         row["item"].get("name_corrected")) for row in rows} == {
         **{f"1-place-{idx}": expected for idx, expected in enumerate(expected_places)},
         "1-media-0": ("都是她的错", "都是他的错", True),
         **({"2-place-0": ("墨尔本站", "猫本站", True)} if layout == "overwritten" else {}),
     }
+
+
+@pytest.mark.parametrize("vol", [232])
+@pytest.mark.parametrize("fragment", ["prefix", "interior", "ambiguous", "over_limit"])
+def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fragment):
+    transcript, out, command = extract
+    previous = (ROOT / f"data/feihua/extracted/{vol}.json").read_bytes()
+    out.write_bytes(previous)
+    release = json.loads(previous)
+    legacy = next(item for item in release["place"] if item["name"] == "沪西鳝筒面")
+    long_quote = legacy["quote"]
+    assert len(long_quote) == 59
+    if fragment == "over_limit":
+        short_quote = long_quote[:51]
+    elif fragment == "interior":
+        short_quote = "这碗面，我中间还有一次，因为去的时候有点晚"
+    else:
+        short_quote = "我统计了一下，我们在二十天之内去吃了五次。"
+    transcript.write_text(f"肥杰：{long_quote}\n", encoding="utf-8")
+
+    # 草稿名字是第三种写法，唯一逐字片段才是能定位旧校对的线索。
+    candidate = {"name": "沪西老弄堂面馆", "quote": short_quote, "name_corrected": False}
+    fresh = {"episode": release["episode"], "place": [candidate], "product": [], "media": []}
+    if fragment in ("ambiguous", "over_limit"):
+        candidate["name"] = legacy["name_original"]
+    if fragment == "ambiguous":
+        fresh["place"].append({**candidate, "name": "另一家面馆"})
+    stage = _stage(transcript, command)
+    draft = stage / "result.json"
+    draft_bytes = json.dumps(fresh, ensure_ascii=False).encode("utf-8")
+    draft.write_bytes(draft_bytes)
+    published = _run(command, stage)
+    if fragment in ("ambiguous", "over_limit"):
+        assert published.returncode != 0 and "OK" not in published.stdout
+        marker = "AMBIGUOUS" if fragment == "ambiguous" else "CONFLICT"
+        assert f"EXTRACT_PROOFREAD_{marker} vol=232 id=232-place-2" in published.stderr
+        assert out.read_bytes() == previous
+        assert draft.read_bytes() == draft_bytes
+        return
+
+    assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+    expected = {**candidate, "name": "沪西鳝筒面", "name_original": "沪西老弄堂（陕西南路新店）",
+                "name_corrected": True}
+    assert json.loads(out.read_bytes()) == {
+        **fresh, "place": [expected], "transcript_sha256": _sha(transcript),
+    }
+    row, = _aggregate(scripts, out, {**os.environ, "PODCAST": "feihua", "TOTAL": str(vol)})
+    assert (row["id"], row["name"], row["item"], row["quote_unverified"]) == (
+        "232-place-0", "沪西鳝筒面", expected, False,
+    )
+
+
+@pytest.mark.parametrize("quote_elsewhere", [True, False])
+def test_reextract_rejects_unique_name_with_conflicting_quote(extract, quote_elsewhere):
+    transcript, out, command = extract
+    quote = "微煌的小海鲜好吃。"
+    different_quote = "路过另一家微煌。"
+    transcript.write_text(f"肥杰：{quote}{different_quote}\n", encoding="utf-8")
+    old = _result("旧发布")
+    old["place"] = [{"name": "威皇", "name_original": "微煌", "name_corrected": True, "quote": quote}]
+    previous = json.dumps(old, ensure_ascii=False).encode("utf-8")
+    out.write_bytes(previous)
+    fresh = _result("新抽取")
+    fresh["place"] = [{"name": "微煌", "quote": different_quote}]
+    if quote_elsewhere:
+        fresh["place"].append({"name": "小海鲜店", "quote": quote})
+    stage = _stage(transcript, command)
+    draft = stage / "result.json"
+    draft_bytes = json.dumps(fresh, ensure_ascii=False).encode("utf-8")
+    draft.write_bytes(draft_bytes)
+
+    rejected = _run(command, stage)
+    assert rejected.returncode != 0 and "OK" not in rejected.stdout
+    assert "EXTRACT_PROOFREAD_CONFLICT vol=001 id=1-place-0" in rejected.stderr
+    assert out.read_bytes() == previous
+    assert draft.read_bytes() == draft_bytes
+
+
+def test_reextract_does_not_replay_proofread_skipped_by_apply(extract, scripts, tmp_path):
+    transcript, out, command = extract
+    env = {**os.environ, "PODCAST": "feihua", "TOTAL": "1"}
+    uncorrected = {"name": "微煌", "quote": "微煌的小海鲜好吃。", "name_corrected": False}
+    transcript.write_text(f"肥杰：{uncorrected['quote']}\n", encoding="utf-8")
+    old = _result("下标漂移后的旧发布")
+    old["place"] = [{"name": "另一家店"}, uncorrected]
+    out.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+    corrections = [dict(id="1-place-0", old_name="微煌", new_name="威皇",
+                        confidence=0.95, evidence="作者简介")]
+    raw = tmp_path / "corrections_raw.json"
+    raw.write_text(json.dumps({"corrections": corrections}, ensure_ascii=False), encoding="utf-8")
+    applied = subprocess.run([sys.executable, str(scripts / "8_proofread.py"), "--apply", str(raw)],
+                             env=env, check=True, capture_output=True, text=True)
+    assert "就地应用 0 条，跳过 1 条（漂移/越界）" in applied.stdout
+    ledger = out.parents[1] / "corrections_applied.json"
+    assert json.loads(ledger.read_bytes()) == corrections
+    assert json.loads(out.read_bytes()) == old
+
+    stage = _stage(transcript, command)
+    fresh = {**_result("新抽取"), "place": [uncorrected]}
+    (stage / "result.json").write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+    published = _run(command, stage)
+    assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+    assert json.loads(out.read_bytes()) == {**fresh, "transcript_sha256": _sha(transcript)}
+    row, = _aggregate(scripts, out, env)
+    assert (row["id"], row["name"], row["item"], row["quote_unverified"]) == (
+        "1-place-0", "微煌", uncorrected, False,
+    )
 
 
 @pytest.mark.parametrize("failure", ["transcript_changed", "invalid_draft", "invalid_proofread"])

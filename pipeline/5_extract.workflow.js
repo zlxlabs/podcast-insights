@@ -64,36 +64,34 @@ def reapply_proofread(result, out, previous):
         if not raw and not corrected:
             return
         sys.path.insert(0, str(ledger.parents[2] / "pipeline"))
-        from _proofread import NAME_KEY, parse_corrections, parse_id
+        from _proofread import NAME_KEY, parse_corrections
 
-        corrections = parse_corrections(raw)
-        if len(corrections) != len(raw):
+        # 步骤 8 也会把漂移跳过的建议写入台账；台账只校验，不作为应用证据。
+        if len(parse_corrections(raw)) != len(raw):
             raise ValueError(f"invalid applied correction: {ledger}")
         vol = int(out.stem)
-        # 旧发布提供引文；台账下标只用于诊断，不参与匹配或去重。
         records = {}
         for cat, idx, item in corrected:
             record = (cat, item["name_original"], item[NAME_KEY[cat]], item.get("quote") or "")
             records.setdefault(record, f"{vol}-{cat}-{idx}")
-        published_pairs = {record[:3] for record in records}
-        for c in corrections:
-            loc = parse_id(c["id"])
-            if not loc or loc[0] != vol:
-                continue
-            pair = (loc[1], c["old_name"], c["new_name"])
-            if pair not in published_pairs:
-                records.setdefault((*pair, ""), c["id"])
 
         # 先在未修改的 draft 上定位，避免一次改名改变后续校对的候选。
         replays = {}
         for (cat, old, new, quote), cid in records.items():
             key = NAME_KEY[cat]
-            matches = [i for i, item in enumerate(result[cat]) if item.get(key) in (old, new)]
-            if len(matches) != 1 and quote:
-                candidates = matches or range(len(result[cat]))
-                quoted = [i for i in candidates if result[cat][i].get("quote") == quote]
-                if quoted:
-                    matches = quoted
+            named = [i for i, item in enumerate(result[cat]) if item.get(key) in (old, new)]
+            quoted = []
+            if quote:
+                # 查整个类别，不能让唯一的名称候选掩盖指向别处的引文。
+                for i, item in enumerate(result[cat]):
+                    fragment = item.get("quote") or ""
+                    if fragment == quote or (0 < len(fragment) <= 50 and fragment in quote):
+                        quoted.append(i)
+            if len(quoted) == 1 and named and quoted[0] not in named:
+                raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
+            if not quoted and len(named) == 1 and quote and result[cat][named[0]].get("quote"):
+                raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
+            matches = quoted or named
             if not matches:
                 continue
             target = (cat, matches[0])
@@ -103,7 +101,7 @@ def reapply_proofread(result, out, previous):
 
         for (cat, idx), (old, new) in replays.items():
             item = result[cat][idx]
-            # 保留原校对的旧名，下次重抽取时仍能与同一条台账记录去重。
+            # 保留旧名作为下次重抽取时已应用校对的证据。
             item["name_original"] = old
             item[NAME_KEY[cat]] = new
             item["name_corrected"] = True
@@ -187,7 +185,7 @@ const RULES = (vol) => {
 第2步：用 Write 把 JSON 写到暂存目录下的 result.json，不要直接写 ${out}。
 - UTF-8，缩进2，中文不要转义成 \\uXXXX。
 - 【JSON 合法性，必须遵守】必须是严格合法 JSON。任何字符串值内部若出现引号，一律改用中文引号「」或『』，绝对禁止裸 ASCII 双引号 "。
-- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED 或 EXTRACT_PROOFREAD_AMBIGUOUS 则附上对应标记），不要直接覆盖输出。
+- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED、EXTRACT_PROOFREAD_AMBIGUOUS 或 EXTRACT_PROOFREAD_CONFLICT 则附上对应标记），不要直接覆盖输出。
 
 只有打印 OK 才报告成功，返回一行纯文本：vol=${vol} place=<数量> product=<数量> media=<数量>（第0步如有指纹不符则附上 EXTRACT_FINGERPRINT_MISMATCH）`
 }
