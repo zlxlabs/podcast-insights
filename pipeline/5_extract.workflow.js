@@ -72,24 +72,25 @@ def reapply_proofread(result, out, previous):
         vol = int(out.stem)
         records = {}
         for cat, idx, item in corrected:
-            record = (cat, item["name_original"], item[NAME_KEY[cat]], item.get("quote") or "")
+            anchor = item.get("quote_original") or item.get("quote") or ""
+            record = (cat, item["name_original"], item[NAME_KEY[cat]], anchor)
             records.setdefault(record, f"{vol}-{cat}-{idx}")
 
         # 先在未修改的 draft 上定位，避免一次改名改变后续校对的候选。
         replays = {}
-        for (cat, old, new, quote), cid in records.items():
+        for (cat, old, new, anchor), cid in records.items():
             key = NAME_KEY[cat]
             named = [i for i, item in enumerate(result[cat]) if item.get(key) in (old, new)]
             quoted = []
-            if quote:
+            if anchor:
                 # 查整个类别，不能让唯一的名称候选掩盖指向别处的引文。
                 for i, item in enumerate(result[cat]):
                     fragment = item.get("quote") or ""
-                    if fragment == quote or (0 < len(fragment) <= 50 and fragment in quote):
+                    if fragment == anchor or (0 < len(fragment) <= 50 and fragment in anchor):
                         quoted.append(i)
             if len(quoted) == 1 and named and quoted[0] not in named:
                 raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
-            if not quoted and len(named) == 1 and quote and result[cat][named[0]].get("quote"):
+            if not quoted and len(named) == 1 and anchor and result[cat][named[0]].get("quote"):
                 raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
             matches = quoted or named
             if not matches:
@@ -97,11 +98,13 @@ def reapply_proofread(result, out, previous):
             target = (cat, matches[0])
             if len(matches) > 1 or target in replays:
                 raise ValueError(f"EXTRACT_PROOFREAD_AMBIGUOUS vol={out.stem} id={cid}")
-            replays[target] = (old, new)
+            replays[target] = (old, new, anchor)
 
-        for (cat, idx), (old, new) in replays.items():
+        for (cat, idx), (old, new, anchor) in replays.items():
             item = result[cat][idx]
-            # 保留旧名作为下次重抽取时已应用校对的证据。
+            # 保留最初的校对引文供后续重放；当前 quote 仍由步骤 6 校验。
+            if anchor:
+                item["quote_original"] = anchor
             item["name_original"] = old
             item[NAME_KEY[cat]] = new
             item["name_corrected"] = True

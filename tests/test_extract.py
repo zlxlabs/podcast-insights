@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / "pipeline/5_extract.workflow.js"
 LEGACY = ROOT / "data/feihua/extracted/001.json"
 MISMATCH = "EXTRACT_FINGERPRINT_MISMATCH vol=001"
+EPISODE_232_PREFIX = "我统计了一下，我们在二十天之内去吃了五次。"
+EPISODE_232_INTERIOR = "这碗面，我中间还有一次，因为去的时候有点晚"
 
 
 @pytest.fixture
@@ -265,9 +267,9 @@ def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fr
     if fragment == "over_limit":
         short_quote = long_quote[:51]
     elif fragment == "interior":
-        short_quote = "这碗面，我中间还有一次，因为去的时候有点晚"
+        short_quote = EPISODE_232_INTERIOR
     else:
-        short_quote = "我统计了一下，我们在二十天之内去吃了五次。"
+        short_quote = EPISODE_232_PREFIX
     transcript.write_text(f"肥杰：{long_quote}\n", encoding="utf-8")
 
     # 草稿名字是第三种写法，唯一逐字片段才是能定位旧校对的线索。
@@ -292,7 +294,7 @@ def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fr
 
     assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
     expected = {**candidate, "name": "沪西鳝筒面", "name_original": "沪西老弄堂（陕西南路新店）",
-                "name_corrected": True}
+                "name_corrected": True, "quote_original": long_quote}
     assert json.loads(out.read_bytes()) == {
         **fresh, "place": [expected], "transcript_sha256": _sha(transcript),
     }
@@ -300,6 +302,44 @@ def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fr
     assert (row["id"], row["name"], row["item"], row["quote_unverified"]) == (
         "232-place-0", "沪西鳝筒面", expected, False,
     )
+
+
+@pytest.mark.parametrize("vol", [232])
+def test_consecutive_reextracts_preserve_episode_232_proofread(extract, scripts, vol):
+    transcript, out, command = extract
+    out.write_bytes((ROOT / f"data/feihua/extracted/{vol}.json").read_bytes())
+    release = json.loads(out.read_bytes())
+    legacy = next(item for item in release["place"] if item["name"] == "沪西鳝筒面")
+    long_quote = legacy["quote"]
+    first, second = EPISODE_232_PREFIX, EPISODE_232_INTERIOR
+    assert len(long_quote) == 59 and len(first) == len(second) == 21
+    assert first in long_quote and second in long_quote and first not in second and second not in first
+    env = {**os.environ, "PODCAST": "feihua", "TOTAL": str(vol)}
+
+    # 第二轮直接消费第一轮发布；两轮草稿名称都不能靠名称匹配校对记录。
+    for revision, (quote, variant) in enumerate([
+        (first, "沪西老弄堂面馆"), (second, "沪西鳝丝面馆"),
+    ], start=1):
+        transcript.write_text(f"肥杰：{long_quote}\n惠子：第 {revision} 版转录。\n", encoding="utf-8")
+        stage = _stage(transcript, command)
+        candidate = {"name": variant, "quote": quote, "name_corrected": False}
+        fresh = {"episode": release["episode"], "place": [candidate], "product": [], "media": []}
+        (stage / "result.json").write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+        published = _run(command, stage)
+        assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+
+        publication = json.loads(out.read_bytes())
+        assert publication["transcript_sha256"] == _sha(transcript)
+        item, = publication["place"]
+        assert {key: item.get(key) for key in ("name", "name_original", "name_corrected", "quote")} == {
+            "name": "沪西鳝筒面", "name_original": "沪西老弄堂（陕西南路新店）",
+            "name_corrected": True, "quote": quote,
+        }, f"第 {revision} 轮发布"
+        row, = _aggregate(scripts, out, env)
+        assert (row["id"], row["name"], row["item"], row["quote_unverified"]) == (
+            "232-place-0", "沪西鳝筒面", item, False,
+        ), f"第 {revision} 轮聚合"
+    assert item["quote_original"] == long_quote
 
 
 @pytest.mark.parametrize("quote_elsewhere", [True, False])
