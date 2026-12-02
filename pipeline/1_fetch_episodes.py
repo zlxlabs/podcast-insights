@@ -243,17 +243,19 @@ def run_public() -> int:
         return 1
 
     ep_path = OUT_DIR / "episodes.json"
-    existing = []
-    if ep_path.exists():
-        try:
-            existing = json.loads(ep_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = []
+    try:
+        existing = json.loads(ep_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if ep_path.is_symlink():
+            raise
+        existing = []
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"无法读取 {ep_path}: {exc}") from exc
     have = {e.get("eid") for e in existing}
     added = [slim(e) for e in raw if e.get("eid") not in have]
     merged = existing + added
     merged.sort(key=lambda e: e.get("pubDate") or "", reverse=True)  # 新→旧，对齐 API 原生序
-    ep_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    C.atomic_write_text(ep_path, json.dumps(merged, ensure_ascii=False, indent=2))
     print(f"[done] +{len(added)} 新集 / 共 {len(merged)} -> {ep_path}")
     for e in sorted(added, key=lambda x: x.get("pubDate") or ""):
         print(f"   + {(e.get('pubDate') or '')[:10]}  {e.get('title','')}")
@@ -286,8 +288,8 @@ def main() -> int:
 
     (OUT_DIR / "episodes_raw.json").write_text(
         json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
-    (OUT_DIR / "episodes.json").write_text(
-        json.dumps(slim_eps, ensure_ascii=False, indent=2), encoding="utf-8")
+    C.atomic_write_text(OUT_DIR / "episodes.json",
+                        json.dumps(slim_eps, ensure_ascii=False, indent=2))
     print(f"[done] total={len(slim_eps)} -> {OUT_DIR/'episodes.json'}")
     return 0
 
