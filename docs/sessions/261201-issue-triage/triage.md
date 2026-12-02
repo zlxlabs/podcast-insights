@@ -156,6 +156,9 @@
 - **主脑验红口径漏洞**：mindHarness PR #59 主脑把生产文件换回基线跑新测试得「2 条全红」即判有效，未看红在哪——实际红在新增函数 `AttributeError`，未走到原缺陷；由 codex 终审识破。此后验红须核对失败点是原缺陷断言，而非导入/属性错误。
 - **卡面前提未证即派**：wecom 32-4 卡把「空 secret 鉴权失效」推论写成修法前提，未先核基线启动分支（空 secret 本不启 webhook），致 PR #36 方向错误被关闭。
 - **安全类卡面措辞**：以攻击者视角描述 HMAC 空密钥的卡面触发 codex-pi-sol `cyber_policy` 拒答；改防御性措辞后通过。
+- **放宽的上限没在本机生效**：盯守两次通知 Codex 池上限提到 50，但本机 routing-profile 仍按 30 拒发（实测 31/30、30/30、54/30），显式 `--executor codex-pi-sol` 只拒不排队；实现卡改走 `--class big`，终审改排队循环。
+- **同机制连败闸**：wecom 32-4 同一机制标识连出第 3 张卡被 `mechanism_streak_redesign_required` 拦截；第 3 张实为独立设计点（HMAC 密钥字节），以 Mechanism-Distinct-Ack 说明后重派。
+- **gate AI 主审误报**：imflow #22 原生 codex 两轮 PASS 后，gate 主审仍报 must_respond（跨 bot 字典遍历），经 disposition 反证申诉解除，多耗约 20 分钟。
 - **resume 禁用期**：agent-config#8627 archive 锁 P0 期间 resume 被盯守停掉 2 次，返修改为「接续新卡 + 新 PR 取代原 PR」。
 - **封账失败**：TaoSheng 卡 `seal_failed` / `seal_version_conflict`，collect 重跑仍失败，验收以 git 为准。
 
