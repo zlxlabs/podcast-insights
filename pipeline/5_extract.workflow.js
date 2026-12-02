@@ -54,9 +54,7 @@ def compatible_quote(fragment, anchor):
         return bool(fragment)
     if not 0 < len(fragment) <= 50 or not anchor:
         return False
-    if fragment in anchor or anchor in fragment:
-        return True
-    # 只需查恰含 15 个非空白字符的最短窗口；窗口内部仍要求逐字相同。
+    # 双向包含也必须共享一个恰含 15 个非空白字符的逐字连续窗口。
     nonblank = [i for i, char in enumerate(fragment) if not char.isspace()]
     return any(fragment[start:end + 1] in anchor for start, end in zip(nonblank, nonblank[14:]))
 
@@ -112,7 +110,7 @@ def reapply_proofread(result, out, previous):
                 continue
             target = (cat, matches[0])
             if len(matches) > 1 or target in replays:
-                raise ValueError(f"EXTRACT_PROOFREAD_AMBIGUOUS vol={out.stem} id={cid}")
+                raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid} reason=ambiguous")
             replays[target] = (old, new, anchor)
 
         for (cat, idx), (old, new, anchor) in replays.items():
@@ -203,7 +201,7 @@ const RULES = (vol) => {
 第2步：用 Write 把 JSON 写到暂存目录下的 result.json，不要直接写 ${out}。
 - UTF-8，缩进2，中文不要转义成 \\uXXXX。
 - 【JSON 合法性，必须遵守】必须是严格合法 JSON。任何字符串值内部若出现引号，一律改用中文引号「」或『』，绝对禁止裸 ASCII 双引号 "。
-- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED、EXTRACT_PROOFREAD_AMBIGUOUS 或 EXTRACT_PROOFREAD_CONFLICT 则附上对应标记），不要直接覆盖输出。
+- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED 或 EXTRACT_PROOFREAD_CONFLICT 则附上对应标记），不要直接覆盖输出。
 
 只有打印 OK 才报告成功，返回一行纯文本：vol=${vol} place=<数量> product=<数量> media=<数量>（第0步如有指纹不符则附上 EXTRACT_FINGERPRINT_MISMATCH）`
 }

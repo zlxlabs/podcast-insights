@@ -234,7 +234,7 @@ def test_reextract_preserves_proofread_through_aggregate(extract, scripts, tmp_p
     published = _run(command, stage)
     if layout in ("ambiguous", "collision", "variant_ambiguous"):
         assert published.returncode != 0 and "OK" not in published.stdout
-        assert "EXTRACT_PROOFREAD_AMBIGUOUS vol=001 id=1-place-1" in published.stderr
+        assert "EXTRACT_PROOFREAD_CONFLICT vol=001 id=1-place-1 reason=ambiguous" in published.stderr
         assert out.read_bytes() == previous
         assert draft.read_bytes() == draft_bytes
         return
@@ -252,6 +252,32 @@ def test_reextract_preserves_proofread_through_aggregate(extract, scripts, tmp_p
         "1-media-0": ("都是她的错", "都是他的错", True),
         **({"2-place-0": ("墨尔本站", "猫本站", True)} if layout == "overwritten" else {}),
     }
+
+
+@pytest.mark.parametrize("vol", [212])
+@pytest.mark.parametrize("with_exact", [False, True], ids=["foreign_only", "alongside_exact"])
+def test_reextract_does_not_rebind_episode_212_short_quote(extract, scripts, vol, with_exact):
+    transcript, out, command = extract
+    previous = (ROOT / f"data/feihua/extracted/{vol}.json").read_bytes()
+    out.write_bytes(previous)
+    release = json.loads(previous)
+    legacy = next(item for item in release["place"] if item["name"] == "北师大学五食堂鸡蛋灌饼窗口")
+    assert legacy["quote"] == "我贼喜欢吃。"
+    transcript.write_text("肥杰：鸡蛋灌饼我贼喜欢吃。\n惠子：老鸭粉丝汤我特别喜欢吃。\n", encoding="utf-8")
+    unrelated = {"name": "老鸭粉丝汤店", "quote": "喜欢吃。", "name_corrected": False}
+    fresh = {"episode": release["episode"], "place": [unrelated], "product": [], "media": []}
+    expected = [unrelated]
+    if with_exact:
+        candidate = {"name": "鸡蛋灌饼摊", "quote": legacy["quote"], "name_corrected": False}
+        fresh["place"].append(candidate)
+        expected.append({**candidate, "name": legacy["name"], "name_original": legacy["name_original"],
+                         "name_corrected": True, "quote_original": legacy["quote"]})
+    stage = _stage(transcript, command)
+    (stage / "result.json").write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+
+    published = _run(command, stage)
+    assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+    assert json.loads(out.read_bytes()) == {**fresh, "place": expected, "transcript_sha256": _sha(transcript)}
 
 
 @pytest.mark.parametrize("vol", [232])
@@ -286,8 +312,8 @@ def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fr
     published = _run(command, stage)
     if fragment in ("ambiguous", "over_limit"):
         assert published.returncode != 0 and "OK" not in published.stdout
-        marker = "AMBIGUOUS" if fragment == "ambiguous" else "CONFLICT"
-        assert f"EXTRACT_PROOFREAD_{marker} vol=232 id=232-place-2" in published.stderr
+        reason = " reason=ambiguous" if fragment == "ambiguous" else ""
+        assert f"EXTRACT_PROOFREAD_CONFLICT vol=232 id=232-place-2{reason}\n" in published.stderr
         assert out.read_bytes() == previous
         assert draft.read_bytes() == draft_bytes
         return
@@ -346,7 +372,7 @@ def test_consecutive_reextracts_preserve_episode_232_proofread(extract, scripts,
         published = _run(command, stage)
         if ambiguous:
             assert published.returncode != 0 and "OK" not in published.stdout
-            assert "EXTRACT_PROOFREAD_AMBIGUOUS vol=232 id=232-place-0" in published.stderr
+            assert "EXTRACT_PROOFREAD_CONFLICT vol=232 id=232-place-0 reason=ambiguous" in published.stderr
             assert out.read_bytes() == previous
             assert draft.read_bytes() == draft_bytes
             return
@@ -363,11 +389,38 @@ def test_consecutive_reextracts_preserve_episode_232_proofread(extract, scripts,
         ), f"第 {revision} 轮聚合"
 
 
+@pytest.mark.parametrize("shorter_side", ["draft", "anchor"])
+def test_reextract_requires_fifteen_nonblank_chars_for_containment(extract, scripts, shorter_side):
+    transcript, out, command = extract
+    fourteen = "甲乙丙丁戊己庚　辛壬癸子丑寅卯"
+    fifteen = fourteen + "辰"
+    longer = f"我们推荐{fifteen}这一家"
+    for shorter, length in [(fourteen, 14), (fifteen, 15)]:
+        assert len("".join(shorter.split())) == length
+        fragment, anchor = (shorter, longer) if shorter_side == "draft" else (longer, shorter)
+        transcript.write_text(f"肥杰：{longer}\n", encoding="utf-8")
+        corrected = {"name": "威皇", "name_original": "微煌", "name_corrected": True, "quote": anchor}
+        previous = {**_result("旧发布"), "place": [corrected]}
+        out.write_text(json.dumps(previous, ensure_ascii=False), encoding="utf-8")
+        stage = _stage(transcript, command)
+        candidate = {"name": "威煌餐馆", "quote": fragment, "name_corrected": False}
+        fresh = {**_result("新抽取"), "place": [candidate]}
+        (stage / "result.json").write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+
+        published = _run(command, stage)
+        assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+        expected = candidate if length == 14 else {**corrected, "quote": fragment, "quote_original": anchor}
+        assert json.loads(out.read_bytes()) == {
+            **fresh, "place": [expected], "transcript_sha256": _sha(transcript),
+        }, f"较短一方为 {shorter_side}，有 {length} 个非空白字符"
+
+
 @pytest.mark.parametrize(("original", "current", "fragment"), [
-    pytest.param("汤底浓郁", "汤底浓郁，吃完还想再去", "这碗面的汤底浓郁", id="reverse_containment"),
+    pytest.param("这碗面的汤底特别浓郁，喝完还想再添一勺", "拌面香气很足，每次吃完都想再来",
+                 "说到汤底，这碗面的汤底特别浓郁，喝完还想再添一勺", id="reverse_containment"),
     pytest.param("这碗面的汤底很浓郁，拌面特别香，还想再来。",
-                 "今天就推荐这家面馆，这碗面的汤底很浓郁，拌面特别香", "今天就推荐这家面馆",
-                 id="current_anchor_only"),
+                 "今天就推荐这家面馆，下次还要带朋友来这里吃，这碗面的汤底很浓郁，拌面特别香",
+                 "今天就推荐这家面馆，下次还要带朋友来这里吃", id="current_anchor_only"),
 ])
 def test_reextract_uses_either_quote_anchor(extract, scripts, original, current, fragment):
     transcript, out, command = extract
