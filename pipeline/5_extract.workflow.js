@@ -28,6 +28,62 @@ const vols = Array.isArray(a.vols) && a.vols.length ? a.vols
 
 const pad = (v) => String(v).padStart(3, '0')
 const hostList = HOSTS.join('、')
+const shQuote = (s) => "'" + s.replaceAll("'", "'\"'\"'") + "'"
+
+// Workflow 不能直接访问文件系统，agent 通过 Bash 原样执行这段确定性逻辑。
+const CHECKPOINT = String.raw`import hashlib, json, sys, tempfile
+from pathlib import Path
+
+
+def reject_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def load_result(path):
+    result = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
+    if (not isinstance(result, dict) or not isinstance(result.get("episode"), dict)
+            or not all(isinstance(result.get(k), list) for k in ("place", "product", "media"))):
+        raise ValueError(f"invalid extract result: {path}")
+    return result
+
+
+trans, out = map(Path, sys.argv[1:3])
+sources = list(trans.glob(f"{out.stem}_*.txt"))
+if len(sources) != 1:
+    sys.exit(f"vol={out.stem}: expected one transcript, found {len(sources)}")
+content = sources[0].read_bytes()
+fingerprint = hashlib.sha256(content).hexdigest()
+mismatch = f"EXTRACT_FINGERPRINT_MISMATCH vol={out.stem}"
+
+if len(sys.argv) == 3:
+    try:
+        previous = load_result(out)
+    except FileNotFoundError:
+        previous = None
+    except ValueError:
+        previous = {}
+    if previous is not None:
+        if previous.get("transcript_sha256") == fingerprint:
+            print("VALID")
+            sys.exit(0)
+        print(mismatch)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{out.stem}-", dir=out.parent))
+    (stage / "transcript.txt").write_bytes(content)
+    print(stage)
+else:
+    stage = Path(sys.argv[3])
+    snapshot = stage / "transcript.txt"
+    if snapshot.read_bytes() != content:
+        sys.exit(f"{mismatch}: transcript changed during extraction")
+    draft = stage / "result.json"
+    result = load_result(draft)
+    result["transcript_sha256"] = fingerprint
+    draft.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+    draft.replace(out)
+    snapshot.unlink()
+    stage.rmdir()
+    print("OK")`
 
 const RULES = (vol) => {
   const p = pad(vol)
@@ -35,10 +91,11 @@ const RULES = (vol) => {
   return `你在处理一档中文播客第 ${vol} 集的"校对转录稿"，提取两位主播（${hostList}）的【推荐内容】为结构化 JSON。
 
 第0步（断点续跑自检）：用 Bash 运行：
-  test -f ${out} && python3 -c "import json,sys; json.load(open('${out}')); print('VALID')" 2>/dev/null
+  python3 -c ${shQuote(CHECKPOINT)} ${shQuote(TRANS)} ${shQuote(out)}
 如果输出 VALID，说明本集已完成，**直接停止**，只返回一行：vol=${vol} skipped
+如果命令失败，立即停止并报告错误。否则，记下最后一行的暂存目录；如果还有 EXTRACT_FINGERPRINT_MISMATCH 行，最终回复须带上该标记。
 
-第1步：用 Bash 运行 \`ls ${TRANS}/${p}_*.txt\` 得到本集转录稿的确切路径，然后用 Read 读取它。
+第1步：用 Read 读取暂存目录下的 transcript.txt，它是本次抽取绑定的转录稿快照。
 - 文件头部是 front-matter（--- 包裹），含 Title 与 Source（即 source_url）。
 - 正文是带说话人标签的口语对话「${HOSTS[0]}：…」「${HOSTS[1] || '嘉宾'}：…」，推荐内容散落在闲聊中、无结构。
 
@@ -60,12 +117,12 @@ const RULES = (vol) => {
   "place": [...], "product": [...], "media": [...]
 }
 
-第2步：用 Write 把 JSON 写到：${out}
+第2步：用 Write 把 JSON 写到暂存目录下的 result.json，不要直接写 ${out}。
 - UTF-8，缩进2，中文不要转义成 \\uXXXX。
 - 【JSON 合法性，必须遵守】必须是严格合法 JSON。任何字符串值内部若出现引号，一律改用中文引号「」或『』，绝对禁止裸 ASCII 双引号 "。
-- 写完后用 Bash 运行 \`python3 -c "import json;json.load(open('${out}'));print('OK')"\` 校验；若报错就修正后重写，直到打印 OK。
+- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误，不要直接覆盖输出。
 
-最后只返回一行纯文本：vol=${vol} place=<数量> product=<数量> media=<数量>`
+只有打印 OK 才报告成功，返回一行纯文本：vol=${vol} place=<数量> product=<数量> media=<数量>（第0步如有指纹不符则附上 EXTRACT_FINGERPRINT_MISMATCH）`
 }
 
 phase('Extract')
