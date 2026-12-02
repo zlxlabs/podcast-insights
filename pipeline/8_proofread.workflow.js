@@ -1,14 +1,21 @@
 export const meta = {
-  name: 'feihua-proofread',
+  name: 'podcast-proofread',
   description: '用每集作者手写 description 校对 ASR 听岔的店名/地名/物品名',
   phases: [{ title: 'Proofread', detail: '逐集对照描述纠错名字' }],
 }
 
 // 每集一个 agent：读取该集 proofread 输入（描述 + 抽出的名字/quote），
 // 找出 ASR 明显听岔、且描述或 quote 上下文能定正的名字。保守：拿不准就不改。
-const HOME = process.env.HOME
-if (!HOME) throw new Error('HOME environment variable is required')
-const ROOT = HOME + '/projects/personal/podcast-insights'
+// Claude Workflow 不提供文件系统或 Node.js API。调用方先按 PODCAST 选定数据目录，
+// 再通过 Workflow({ scriptPath, args: { baseDir, total } }) 传入播客配置：
+//   baseDir: data/<播客 key> 的绝对路径（与 --build-inputs 一致）
+//   total: 从 baseDir/episodes/episodes.json 读取条目数，全集号为 1..total
+//   vols: 可选的集号列表，指定子集或非连续集号时用它替代 total
+const { baseDir, total, vols: selectedVols } = args ?? {}
+if (typeof baseDir !== 'string' || !baseDir.startsWith('/') ||
+    (selectedVols === undefined ? !Number.isSafeInteger(total) || total < 1 : !Array.isArray(selectedVols))) {
+  throw new Error('PROOFREAD_CONFIG_MISSING: pass args.baseDir plus either args.total or args.vols')
+}
 
 const SCHEMA = {
   type: 'object',
@@ -33,16 +40,12 @@ const SCHEMA = {
   required: ['corrections'],
 }
 
-// args 可能以数组、逗号串或对象({vols:[...]})传入，统一归一为整数数组；缺省=全量 1..234
-const vols = Array.isArray(args) ? args
-  : (args && Array.isArray(args.vols)) ? args.vols
-  : (typeof args === 'string' && args.trim()) ? args.split(',').map((s) => parseInt(s.trim(), 10)).filter(Number.isFinite)
-  : Array.from({ length: 234 }, (_, i) => i + 1)
+const vols = selectedVols ?? Array.from({ length: total }, (_, i) => i + 1)
 log(`校对 ${vols.length} 集`)
 
 const prompt = (vol) => {
-  const f = `${ROOT}/data/feihua/proofread/${String(vol).padStart(3, '0')}.json`
-  return `你是中文播客《肥话连篇》的校对。先用 Read 工具读取这个文件：
+  const f = `${baseDir}/proofread/${String(vol).padStart(3, '0')}.json`
+  return `你是这档中文播客的校对。先用 Read 工具读取这个文件：
 ${f}
 
 文件内含该集作者手写的 description（拼写可信）和一组从语音转写(ASR)里抽出的推荐条目，

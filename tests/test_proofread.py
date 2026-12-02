@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""校对纯函数单测：抽条、解析校验、置信分流、就地应用。
-
-被测对象是 pipeline/_proofread.py（不触网、不读盘、无副作用除显式就地改 dict）。
-"""
+"""校对纯函数单测与 Claude Workflow 集号调度回归测试。"""
+import json
+import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline"))
+import pytest
+
+PIPELINE = Path(__file__).resolve().parents[1] / "pipeline"
+WORKFLOW = PIPELINE / "8_proofread.workflow.js"
+sys.path.insert(0, str(PIPELINE))
 
 import _proofread as P  # noqa: E402
 
@@ -140,3 +143,57 @@ def test_apply_corrections_skips_unknown_location():
     ]
     applied, skipped = P.apply_corrections(ex, corr)
     assert (applied, skipped) == (0, 3)
+
+
+def _run_workflow(config):
+    # 模拟 Claude 暴露的 Workflow API；沙箱内不暴露 process 或文件系统。
+    return subprocess.run(
+        ["node", "-e", """
+const { readFileSync } = require('node:fs')
+const { runInNewContext } = require('node:vm')
+const source = readFileSync(process.argv[1], 'utf8').replace(/^export const meta/, 'const meta')
+const calls = []
+runInNewContext(`(async () => { ${source} })()`, {
+  args: JSON.parse(process.argv[2]) ?? undefined,
+  log: () => {},
+  pipeline: (items, stage) => Promise.all(items.map(stage)),
+  agent: async (prompt, { label }) => {
+    calls.push([label, prompt.split('\\n')[1]])
+    return { corrections: [] }
+  },
+}).then(() => console.log(JSON.stringify(calls)))
+""", str(WORKFLOW), json.dumps(config)],
+        capture_output=True, text=True,
+    )
+
+
+@pytest.mark.parametrize("count, selection", [(236, None), (3, None), (236, [236, 2])])
+def test_proofread_workflow_dispatches_configured_episodes(tmp_path, count, selection):
+    base_dir = tmp_path / "data" / "another-podcast"
+    manifest = base_dir / "episodes" / "episodes.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{"title": f"VOL.{i}"} for i in range(1, count + 1)]))
+    config = {"baseDir": str(base_dir), "total": len(json.loads(manifest.read_text()))}
+    if selection is not None:
+        config["vols"] = selection
+
+    run = _run_workflow(config)
+    assert run.returncode == 0, run.stderr
+    expected = range(1, count + 1) if selection is None else selection
+    assert json.loads(run.stdout) == [
+        [f"proofread:{vol:03d}", str(base_dir / "proofread" / f"{vol:03d}.json")]
+        for vol in expected
+    ]
+
+
+@pytest.mark.parametrize("config", [None, {"total": 3}, {"baseDir": "/data/custom"}])
+def test_proofread_workflow_requires_config(config):
+    run = _run_workflow(config)
+    assert run.returncode != 0
+    assert "Error: PROOFREAD_CONFIG_MISSING:" in run.stderr
+
+
+def test_proofread_workflow_has_no_hardcoded_podcast_or_limit():
+    source = WORKFLOW.read_text(encoding="utf-8")
+    assert "feihua" not in source
+    assert "234" not in source
