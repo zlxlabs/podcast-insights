@@ -303,7 +303,7 @@ def test_reextract_replays_shortened_episode_232_quote(extract, scripts, vol, fr
 
 
 @pytest.mark.parametrize("quote_elsewhere", [True, False])
-def test_reextract_rejects_unique_name_with_conflicting_quote(extract, quote_elsewhere):
+def test_reextract_rejects_unique_name_with_conflicting_quote(extract, scripts, quote_elsewhere):
     transcript, out, command = extract
     quote = "微煌的小海鲜好吃。"
     different_quote = "路过另一家微煌。"
