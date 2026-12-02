@@ -29,7 +29,7 @@
 
 | 卡 | 覆盖 | 文件 | 依赖 | 验收判据 |
 |---|---|---|---|---|
-| PCI-1 不毁已有数据（**已验收，PR #8 待用户网页合并**） | #6（=#4 C1、C6） | `_common.py` 1/2/3 步脚本 | 无 | 损坏 episodes.json → 非零退出且文件逐字节不变；写中途失败原稿不变、无残留临时文件 |
+| PCI-1 不毁已有数据（**已合并 PR #8 → `fb66bbdc0352`，issue #6 已关闭**；原生 Codex 终审 PASS、本地 76 passed） | #6（=#4 C1、C6） | `_common.py` 1/2/3 步脚本 | 无 | 损坏 episodes.json → 非零退出且文件逐字节不变；写中途失败原稿不变、无残留临时文件 |
 | PCI-2 抽取断点绑定输入指纹 | #4 C9 | `pipeline/5_extract.workflow.js` | 无 | 换掉/截短转录稿后重跑必重算 |
 | PCI-3 步骤 2 终态与投影 | #4 C3、C7、C8，#5 F3 | `pipeline/2_submit_transcribe.py` | PCI-1 合并（同文件） | 全 success 删投影重跑可重建；队头失败有上限且不堵后续；受理前落 submitting |
 | PCI-4 步骤 6 发布完整快照 | #4 C4、C2，#5 F5、F6 | `pipeline/6_aggregate.py`、新测试 | PCI-1 合并（复用原子写 helper） | 按清单全集计算，缺输入即失败不覆盖；`items` 契约测试走真实 main |
@@ -147,7 +147,7 @@
 
 | 仓 | PR | head SHA | 事项 | 风险一句话 |
 |---|---|---|---|---|
-| podcast-insights | #8 | 6729b96d1b4d9007b7ef5e4e20896f2df18524c0 | 请用户在 GitHub 网页合并（本仓无 CI，合并闸不放行主脑） | 低：本地 76 passed、基线验红 5F、原生 codex 终审 PASS；手工部署，合并不上线 |
+| podcast-insights | #8 | 6729b96d1b4d9007b7ef5e4e20896f2df18524c0 | **已于 2026-12-02 网页合并（merge `fb66bbdc0352`），issue #6 已关闭** | 无 |
 
 ## 九、流程摩擦记录
 
