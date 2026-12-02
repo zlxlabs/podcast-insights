@@ -34,6 +34,8 @@ const shQuote = (s) => "'" + s.replaceAll("'", "'\"'\"'") + "'"
 const CHECKPOINT = String.raw`import hashlib, json, sys, tempfile
 from pathlib import Path
 
+CATS = ("place", "product", "media")
+
 
 def reject_constant(value):
     raise ValueError(f"invalid JSON constant: {value}")
@@ -42,7 +44,7 @@ def reject_constant(value):
 def load_result(path):
     result = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
     if (not isinstance(result, dict) or not isinstance(result.get("episode"), dict)
-            or not all(isinstance(result.get(k), list) for k in ("place", "product", "media"))):
+            or not all(isinstance(result.get(k), list) for k in CATS)):
         raise ValueError(f"invalid extract result: {path}")
     return result
 
@@ -53,9 +55,14 @@ def reapply_proofread(result, out, previous):
         try:
             raw = json.loads(ledger.read_text(encoding="utf-8"), parse_constant=reject_constant)
         except FileNotFoundError:
-            return  # 尚未运行步骤 8
+            raw = []  # 台账可以缺失，旧发布仍可能包含已应用的校对。
         if not isinstance(raw, list):
             raise ValueError(f"expected a corrections array: {ledger}")
+        corrected = [(cat, idx, item) for cat in CATS
+                     for idx, item in enumerate(previous.get(cat, []))
+                     if item.get("name_corrected") is True and "name_original" in item]
+        if not raw and not corrected:
+            return
         sys.path.insert(0, str(ledger.parents[2] / "pipeline"))
         from _proofread import NAME_KEY, parse_corrections, parse_id
 
@@ -63,39 +70,42 @@ def reapply_proofread(result, out, previous):
         if len(corrections) != len(raw):
             raise ValueError(f"invalid applied correction: {ledger}")
         vol = int(out.stem)
-        # 先在未修改的 draft 上定位，避免一次改名改变后续校对的候选。
-        replays = {}
+        # 旧发布提供引文；台账下标只用于诊断，不参与匹配或去重。
+        records = {}
+        for cat, idx, item in corrected:
+            record = (cat, item["name_original"], item[NAME_KEY[cat]], item.get("quote") or "")
+            records.setdefault(record, f"{vol}-{cat}-{idx}")
+        published_pairs = {record[:3] for record in records}
         for c in corrections:
             loc = parse_id(c["id"])
             if not loc or loc[0] != vol:
                 continue
-            _, cat, _ = loc
+            pair = (loc[1], c["old_name"], c["new_name"])
+            if pair not in published_pairs:
+                records.setdefault((*pair, ""), c["id"])
+
+        # 先在未修改的 draft 上定位，避免一次改名改变后续校对的候选。
+        replays = {}
+        for (cat, old, new, quote), cid in records.items():
             key = NAME_KEY[cat]
-            old, new = c["old_name"], c["new_name"]
             matches = [i for i, item in enumerate(result[cat]) if item.get(key) in (old, new)]
-            if len(matches) > 1:
-                # 台账下标会过期，从上次发布的校对字段找回原引文，不用旧下标打破平局。
-                prior = [item for item in previous.get(cat, [])
-                         if item.get(key) == new and item.get("name_original") == old]
-                if len(prior) == 1 and (quote := prior[0].get("quote")):
-                    quoted = [i for i in matches if result[cat][i].get("quote") == quote]
-                    if quoted:
-                        matches = quoted
+            if len(matches) != 1 and quote:
+                candidates = matches or range(len(result[cat]))
+                quoted = [i for i in candidates if result[cat][i].get("quote") == quote]
+                if quoted:
+                    matches = quoted
             if not matches:
                 continue
             target = (cat, matches[0])
             if len(matches) > 1 or target in replays:
-                raise ValueError(f"EXTRACT_PROOFREAD_AMBIGUOUS vol={out.stem} id={c['id']}")
-            replays[target] = c
+                raise ValueError(f"EXTRACT_PROOFREAD_AMBIGUOUS vol={out.stem} id={cid}")
+            replays[target] = (old, new)
 
-        for (cat, idx), c in replays.items():
+        for (cat, idx), (old, new) in replays.items():
             item = result[cat][idx]
-            key = NAME_KEY[cat]
-            if item.get(key) == c["old_name"]:
-                item["name_original"] = c["old_name"]
-            else:  # 抽取已自行纠错，仍需保留原名。
-                item.setdefault("name_original", c["old_name"])
-            item[key] = c["new_name"]
+            # 保留原校对的旧名，下次重抽取时仍能与同一条台账记录去重。
+            item["name_original"] = old
+            item[NAME_KEY[cat]] = new
             item["name_corrected"] = True
     except Exception:
         print(f"EXTRACT_PROOFREAD_REAPPLY_FAILED vol={out.stem}", file=sys.stderr)

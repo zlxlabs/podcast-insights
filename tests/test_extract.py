@@ -124,6 +124,9 @@ def test_invalid_or_legacy_output_is_rebuilt(extract, old_output):
     ("transcript_changed", "same"),
     ("transcript_changed", "shifted"),
     ("transcript_changed", "quoted"),
+    ("transcript_changed", "variant"),
+    ("transcript_changed", "variant_ambiguous"),
+    ("transcript_changed", "overwritten"),
     ("transcript_changed", "ambiguous"),
     ("transcript_changed", "collision"),
 ])
@@ -134,20 +137,24 @@ def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monk
     shutil.copytree(ROOT / "config", tmp_path / "config")
     monkeypatch.chdir(tmp_path.parent)  # Bash 不必从 workflow 的仓库根目录启动
     env = {**os.environ, "PODCAST": "feihua", "TOTAL": "1"}
-    transcript.write_text("肥杰：喜鼎不错，微煌的小海鲜好吃。\n", encoding="utf-8")
+    variant = layout in ("variant", "variant_ambiguous")
+    before, after, quote = ("今半（銀座店）", "人形町今半", "今半的小海鲜好吃。") if variant else (
+        "微煌", "威皇", "微煌的小海鲜好吃。"
+    )
+    transcript.write_text(f"肥杰：喜鼎不错，{quote}\n", encoding="utf-8")
 
     old = _result("旧抽取")
     first_name = "威皇" if layout == "collision" else "喜鼎"
-    old["place"] = [{"name": first_name}, {"name": "微煌", "quote": "微煌的小海鲜好吃。"}]
+    old["place"] = [{"name": first_name}, {"name": before, "quote": quote}]
     old["media"] = [{"title": "都是他的错"}]
     if trigger == "transcript_changed":
         old["transcript_sha256"] = _sha(transcript)
     out.write_text(json.dumps(old), encoding="utf-8")
     corrections = [
-        dict(id=cid, old_name=before, new_name=after, confidence=0.95, evidence="作者简介")
-        for cid, before, after in [
+        dict(id=cid, old_name=original, new_name=corrected_name, confidence=0.95, evidence="作者简介")
+        for cid, original, corrected_name in [
             ("1-place-0", first_name, "喜顶"),
-            ("1-place-1", "微煌", "威皇"),
+            ("1-place-1", before, after),
             ("1-media-0", "都是他的错", "都是她的错"),
         ]
     ]
@@ -155,14 +162,33 @@ def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monk
     raw.write_text(json.dumps({"corrections": corrections}), encoding="utf-8")
     subprocess.run([sys.executable, str(scripts / "8_proofread.py"), "--apply", str(raw)],
                    env=env, check=True, capture_output=True, text=True)
-    assert json.loads((out.parents[1] / "corrections_applied.json").read_bytes()) == corrections
+    ledger = out.parents[1] / "corrections_applied.json"
+    assert json.loads(ledger.read_bytes()) == corrections
     previous = out.read_bytes()
     corrected = json.loads(previous)
-    assert [i["name"] for i in corrected["place"]] == ["喜顶", "威皇"]
+    assert [i["name"] for i in corrected["place"]] == ["喜顶", after]
+    assert corrected["place"][1] == {
+        "name": after, "name_original": before, "name_corrected": True, "quote": quote,
+    }
     assert corrected["media"][0]["title"] == "都是她的错"
+    if layout == "overwritten":
+        other = _result("另一集")
+        other["episode"]["vol"] = 2
+        other["place"] = [{"name": "猫本站"}]
+        other_out = out.with_name("002.json")
+        other_out.write_text(json.dumps(other), encoding="utf-8")
+        second_batch = [dict(id="2-place-0", old_name="猫本站", new_name="墨尔本站",
+                             confidence=0.95, evidence="作者简介")]
+        raw.write_text(json.dumps({"corrections": second_batch}), encoding="utf-8")
+        subprocess.run([sys.executable, str(scripts / "8_proofread.py"), "--apply", str(raw)],
+                       env=env, check=True, capture_output=True, text=True)
+        assert json.loads(ledger.read_bytes()) == second_batch
+        assert json.loads(other_out.read_bytes())["place"][0]["name"] == "墨尔本站"
+        assert out.read_bytes() == previous
+        env["TOTAL"] = "2"
     if trigger == "transcript_changed":
         assert _run(command).stdout == "VALID\n"
-        transcript.write_text("肥杰：我推荐喜顶，微煌的小海鲜好吃。路过另一家微煌。\n", encoding="utf-8")
+        transcript.write_text(f"肥杰：我推荐喜顶，{quote}路过另一家微煌。\n", encoding="utf-8")
 
     stage = _stage(transcript, command)
     assert out.read_bytes() == previous
@@ -174,25 +200,30 @@ def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monk
         fresh["place"] = [{"name": "威皇"}]
     else:
         fresh["place"] = old["place"][1:] + old["place"][:1]
-        expected_places = [("威皇", "微煌", True), ("喜顶", "喜鼎", True)]
+        expected_places = [(after, before, True), ("喜顶", "喜鼎", True)]
+        if variant:
+            fresh["place"][0] = {"name": "今半", "quote": quote}
         if layout == "quoted":
             fresh["place"].append({"name": "微煌", "quote": "路过另一家微煌。"})
             expected_places.append(("微煌", None, None))
-        elif layout == "ambiguous":
+        elif layout in ("ambiguous", "variant_ambiguous"):
             fresh["place"].append(dict(fresh["place"][0]))
     fresh["media"] = [{"title": "都是她的错"}]
     draft = stage / "result.json"
     draft_bytes = json.dumps(fresh, ensure_ascii=False).encode("utf-8")
     draft.write_bytes(draft_bytes)
     published = _run(command, stage)
-    if layout in ("ambiguous", "collision"):
+    if layout in ("ambiguous", "collision", "variant_ambiguous"):
         assert published.returncode != 0 and "OK" not in published.stdout
         assert "EXTRACT_PROOFREAD_AMBIGUOUS vol=001 id=1-place-1" in published.stderr
         assert out.read_bytes() == previous
         assert draft.read_bytes() == draft_bytes
         return
     assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
-    assert json.loads(out.read_bytes())["episode"]["title"] == "新抽取"
+    publication = json.loads(out.read_bytes())
+    assert publication["episode"]["title"] == "新抽取"
+    assert [(item["name"], item.get("name_original"), item.get("name_corrected"))
+            for item in publication["place"]] == expected_places
     assert _run(command).stdout == "VALID\n"
 
     subprocess.run([sys.executable, str(scripts / "6_aggregate.py")],
@@ -202,6 +233,7 @@ def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monk
                         row["item"].get("name_corrected")) for row in rows} == {
         **{f"1-place-{idx}": expected for idx, expected in enumerate(expected_places)},
         "1-media-0": ("都是她的错", "都是他的错", True),
+        **({"2-place-0": ("墨尔本站", "猫本站", True)} if layout == "overwritten" else {}),
     }
 
 
