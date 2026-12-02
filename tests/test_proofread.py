@@ -145,10 +145,21 @@ def test_apply_corrections_skips_unknown_location():
     assert (applied, skipped) == (0, 3)
 
 
-def _run_workflow(config):
-    # 模拟 Claude 暴露的 Workflow API；沙箱内不暴露 process 或文件系统。
+@pytest.fixture
+def workflow_repo(tmp_path, monkeypatch):
+    monkeypatch.delenv("PODCAST", raising=False)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    pipeline = tmp_path / "pipeline"
+    pipeline.mkdir()
+    (pipeline / "_common.py").write_bytes((PIPELINE / "_common.py").read_bytes())
+    return tmp_path
+
+
+def _run_workflow(config, cwd):
+    # 模拟 Workflow API；探查 agent 执行工作流实际发出的命令，不替它解析配置。
     return subprocess.run(
         ["node", "-e", """
+const { spawnSync } = require('node:child_process')
 const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const source = readFileSync(process.argv[1], 'utf8').replace(/^export const meta/, 'const meta')
@@ -158,12 +169,19 @@ runInNewContext(`(async () => { ${source} })()`, {
   log: () => {},
   pipeline: (items, stage) => Promise.all(items.map(stage)),
   agent: async (prompt, { label }) => {
+    if (label === 'proofread-config') {
+      const command = prompt.split('```')[1].slice('bash'.length)
+      const run = spawnSync('bash', ['-c', command], { encoding: 'utf8' })
+      if (run.error) throw run.error
+      calls.push([label, run.stdout])
+      return run.status === 0 ? JSON.parse(run.stdout) : {}
+    }
     calls.push([label, prompt.split('\\n')[1]])
     return { corrections: [] }
   },
 }).then(() => console.log(JSON.stringify(calls)))
 """, str(WORKFLOW), json.dumps(config)],
-        capture_output=True, text=True,
+        cwd=cwd, capture_output=True, text=True,
     )
 
 
@@ -177,7 +195,7 @@ def test_proofread_workflow_dispatches_configured_episodes(tmp_path, count, sele
     if selection is not None:
         config["vols"] = selection
 
-    run = _run_workflow(config)
+    run = _run_workflow(config, tmp_path)
     assert run.returncode == 0, run.stderr
     expected = range(1, count + 1) if selection is None else selection
     assert json.loads(run.stdout) == [
@@ -186,9 +204,38 @@ def test_proofread_workflow_dispatches_configured_episodes(tmp_path, count, sele
     ]
 
 
-@pytest.mark.parametrize("config", [None, {"total": 3}, {"baseDir": "/data/custom"}])
-def test_proofread_workflow_requires_config(config):
-    run = _run_workflow(config)
+@pytest.mark.parametrize("from_env", [False, True], ids=["dotenv", "environment"])
+def test_proofread_workflow_discovers_episodes(workflow_repo, monkeypatch, from_env):
+    key = "another-podcast"
+    dotenv_key = "unused" if from_env else key
+    (workflow_repo / ".env").write_text(f'PODCAST="{dotenv_key}"\n')
+    if from_env:
+        monkeypatch.setenv("PODCAST", key)
+    base_dir = workflow_repo / "data" / key
+    manifest = base_dir / "episodes" / "episodes.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{"title": f"VOL.{vol}"} for vol in range(1, 237)]))
+
+    run = _run_workflow(None, manifest.parent)
+    assert run.returncode == 0, run.stderr
+    discovery, *calls = json.loads(run.stdout)
+    assert discovery[0] == "proofread-config"
+    assert json.loads(discovery[1]) == {"baseDir": str(base_dir), "total": 236}
+    assert calls == [
+        [f"proofread:{vol:03d}", str(base_dir / "proofread" / f"{vol:03d}.json")]
+        for vol in range(1, 237)
+    ]
+
+
+@pytest.mark.parametrize("config, podcast", [
+    (None, None), ({"total": 3}, None), ({"baseDir": "custom"}, None), (None, "unlisted"),
+])
+def test_proofread_workflow_requires_config(workflow_repo, monkeypatch, config, podcast):
+    if config and "baseDir" in config:
+        config = {"baseDir": str(workflow_repo / config["baseDir"])}
+    if podcast is not None:
+        monkeypatch.setenv("PODCAST", podcast)
+    run = _run_workflow(config, workflow_repo)
     assert run.returncode != 0
     assert "Error: PROOFREAD_CONFIG_MISSING:" in run.stderr
 

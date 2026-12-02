@@ -6,15 +6,44 @@ export const meta = {
 
 // 每集一个 agent：读取该集 proofread 输入（描述 + 抽出的名字/quote），
 // 找出 ASR 明显听岔、且描述或 quote 上下文能定正的名字。保守：拿不准就不改。
-// Claude Workflow 不提供文件系统或 Node.js API。调用方先按 PODCAST 选定数据目录，
-// 再通过 Workflow({ scriptPath, args: { baseDir, total } }) 传入播客配置：
-//   baseDir: data/<播客 key> 的绝对路径（与 --build-inputs 一致）
-//   total: 从 baseDir/episodes/episodes.json 读取条目数，全集号为 1..total
-//   vols: 可选的集号列表，指定子集或非连续集号时用它替代 total
-const { baseDir, total, vols: selectedVols } = args ?? {}
+// Workflow 沙箱不能直接读文件；缺少参数时由一个 agent 在当前仓库执行只读探查。
+// baseDir 可覆盖数据目录，vols 可选择集号，否则使用 total 或清单条目数。
+let { baseDir, total, vols: selectedVols } = args ?? {}
+const needsTotal = total === undefined && selectedVols === undefined
+if (baseDir === undefined || needsTotal) {
+  const config = await agent(`在当前仓库用 Bash 原样执行以下命令。成功时原样返回 stdout 的 JSON，失败时返回 {}；不要猜测配置。
+\`\`\`bash
+root=$(git rev-parse --show-toplevel) && cd "$root" && PYTHONPATH="$PWD/pipeline" python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+from _common import data_dir, load_dotenv
+
+base_dir = ${typeof baseDir === 'string' ? JSON.stringify(baseDir) : 'None'}
+if base_dir is None:
+    load_dotenv()
+    podcast = os.environ.get("PODCAST", "").strip()
+    if not podcast:
+        raise SystemExit("PODCAST is missing")
+    base_dir = data_dir(podcast)
+config = {"baseDir": str(base_dir)}
+if ${needsTotal ? 'True' : 'False'}:
+    episodes = json.loads((Path(base_dir) / "episodes" / "episodes.json").read_text(encoding="utf-8"))
+    if not isinstance(episodes, list) or not episodes:
+        raise SystemExit("episodes.json must contain a non-empty list")
+    config["total"] = len(episodes)
+print(json.dumps(config))
+PY
+\`\`\``, {
+    label: 'proofread-config',
+    schema: { type: 'object', properties: { baseDir: { type: 'string' }, total: { type: 'integer' } } },
+  })
+  if (baseDir === undefined) baseDir = config?.baseDir
+  if (needsTotal) total = config?.total
+}
 if (typeof baseDir !== 'string' || !baseDir.startsWith('/') ||
     (selectedVols === undefined ? !Number.isSafeInteger(total) || total < 1 : !Array.isArray(selectedVols))) {
-  throw new Error('PROOFREAD_CONFIG_MISSING: pass args.baseDir plus either args.total or args.vols')
+  throw new Error('PROOFREAD_CONFIG_MISSING: set PODCAST and provide episodes/episodes.json, or pass args.baseDir and args.total or args.vols')
 }
 
 const SCHEMA = {
