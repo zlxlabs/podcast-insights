@@ -7,15 +7,20 @@ export const meta = {
 // 每集一个 agent：读取该集 proofread 输入（描述 + 抽出的名字/quote），
 // 找出 ASR 明显听岔、且描述或 quote 上下文能定正的名字。保守：拿不准就不改。
 // Workflow 沙箱不能直接读文件；缺少参数时由一个 agent 在当前仓库执行只读探查。
-// baseDir 可覆盖数据目录，vols 可选择集号，否则使用 total 或清单条目数。
+// baseDir 可覆盖数据目录；显式传 vols 或 total 选集，否则按清单原序调度。
 let { baseDir, total, vols: selectedVols } = args ?? {}
-const needsTotal = total === undefined && selectedVols === undefined
-if (baseDir === undefined || needsTotal) {
+if (Array.isArray(args)) selectedVols = args
+else if (typeof args === 'string' && args.trim()) {
+  selectedVols = args.split(',').map((s) => parseInt(s.trim(), 10)).filter(Number.isFinite)
+}
+const discoverVols = total === undefined && selectedVols === undefined
+if (baseDir === undefined || discoverVols) {
   const config = await agent(`在当前仓库用 Bash 原样执行以下命令。成功时原样返回 stdout 的 JSON，失败时返回 {}；不要猜测配置。
 \`\`\`bash
-root=$(git rev-parse --show-toplevel) && cd "$root" && PYTHONPATH="$PWD/pipeline" python3 - <<'PY'
+root=$(git rev-parse --show-toplevel) && cd "$root" && PYTHONPATH="$PWD/pipeline" python3 -B - <<'PY'
 import json
 import os
+import re
 from pathlib import Path
 from _common import data_dir, load_dotenv
 
@@ -27,22 +32,40 @@ if base_dir is None:
         raise SystemExit("PODCAST is missing")
     base_dir = data_dir(podcast)
 config = {"baseDir": str(base_dir)}
-if ${needsTotal ? 'True' : 'False'}:
+if ${discoverVols ? 'True' : 'False'}:
     episodes = json.loads((Path(base_dir) / "episodes" / "episodes.json").read_text(encoding="utf-8"))
     if not isinstance(episodes, list) or not episodes:
         raise SystemExit("episodes.json must contain a non-empty list")
-    config["total"] = len(episodes)
+    vols = []
+    for episode in episodes:
+        # 与 8_proofread.py 的 load_extracted 一致：显式集号优先，否则从标题取 VOL。
+        vol = episode.get("vol")
+        if not vol and (match := re.search(r"VOL\\.?\\s*(\\d+)", episode.get("title") or "", re.I)):
+            vol = int(match.group(1))
+        if vol:
+            vols.append(int(vol))
+    if not vols:
+        raise SystemExit("episodes.json has no episode numbers")
+    config["vols"] = vols
 print(json.dumps(config))
 PY
 \`\`\``, {
     label: 'proofread-config',
-    schema: { type: 'object', properties: { baseDir: { type: 'string' }, total: { type: 'integer' } } },
+    schema: {
+      type: 'object',
+      properties: {
+        baseDir: { type: 'string' },
+        vols: { type: 'array', items: { type: 'integer' } },
+      },
+    },
   })
   if (baseDir === undefined) baseDir = config?.baseDir
-  if (needsTotal) total = config?.total
+  if (discoverVols) selectedVols = config?.vols
 }
 if (typeof baseDir !== 'string' || !baseDir.startsWith('/') ||
-    (selectedVols === undefined ? !Number.isSafeInteger(total) || total < 1 : !Array.isArray(selectedVols))) {
+    (selectedVols === undefined
+      ? !Number.isSafeInteger(total) || total < 1
+      : !Array.isArray(selectedVols) || (discoverVols && selectedVols.length === 0))) {
   throw new Error('PROOFREAD_CONFIG_MISSING: set PODCAST and provide episodes/episodes.json, or pass args.baseDir and args.total or args.vols')
 }
 

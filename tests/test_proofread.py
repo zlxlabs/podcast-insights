@@ -148,6 +148,8 @@ def test_apply_corrections_skips_unknown_location():
 @pytest.fixture
 def workflow_repo(tmp_path, monkeypatch):
     monkeypatch.delenv("PODCAST", raising=False)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     pipeline = tmp_path / "pipeline"
     pipeline.mkdir()
@@ -220,10 +222,77 @@ def test_proofread_workflow_discovers_episodes(workflow_repo, monkeypatch, from_
     assert run.returncode == 0, run.stderr
     discovery, *calls = json.loads(run.stdout)
     assert discovery[0] == "proofread-config"
-    assert json.loads(discovery[1]) == {"baseDir": str(base_dir), "total": 236}
+    assert json.loads(discovery[1]) == {"baseDir": str(base_dir), "vols": list(range(1, 237))}
+    assert not (workflow_repo / "pipeline" / "__pycache__").exists()
     assert calls == [
         [f"proofread:{vol:03d}", str(base_dir / "proofread" / f"{vol:03d}.json")]
         for vol in range(1, 237)
+    ]
+
+
+@pytest.mark.parametrize("selection", [[236, 2], "236,2"], ids=["array", "comma-string"])
+def test_proofread_workflow_normalizes_top_level_selection(workflow_repo, monkeypatch, selection):
+    monkeypatch.setenv("PODCAST", "selected-podcast")
+    base_dir = workflow_repo / "data" / "selected-podcast"
+    manifest = base_dir / "episodes" / "episodes.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{"title": f"VOL.{vol}"} for vol in range(1, 237)]))
+
+    run = _run_workflow(selection, workflow_repo)
+    assert run.returncode == 0, run.stderr
+    discovery, *calls = json.loads(run.stdout)
+    assert discovery[0] == "proofread-config"
+    assert json.loads(discovery[1]) == {"baseDir": str(base_dir)}
+    assert calls == [
+        ["proofread:236", str(base_dir / "proofread" / "236.json")],
+        ["proofread:002", str(base_dir / "proofread" / "002.json")],
+    ]
+
+
+def test_proofread_workflow_dispatches_sparse_manifest(workflow_repo, monkeypatch):
+    key = "sparse-podcast"
+    monkeypatch.setenv("PODCAST", key)
+    config_dir = workflow_repo / "config"
+    config_dir.mkdir()
+    (config_dir / f"{key}.json").write_text(json.dumps({"key": key}))
+    for filename in ("8_proofread.py", "_proofread.py"):
+        (workflow_repo / "pipeline" / filename).write_bytes((PIPELINE / filename).read_bytes())
+
+    base_dir = workflow_repo / "data" / key
+    manifest = base_dir / "episodes" / "episodes.json"
+    manifest.parent.mkdir(parents=True)
+    # 反序，避免把“保留清单原序”误测成“按编号排序”。
+    entries = [
+        {"eid": "third", "title": "vOl 003", "description": "third episode"},
+        {"eid": "first", "title": "VOL.001", "description": "first episode"},
+    ]
+    manifest.write_text(json.dumps(entries))
+    extracted_dir = base_dir / "extracted"
+    extracted_dir.mkdir()
+    for vol, entry in zip((3, 1), entries):
+        (extracted_dir / f"{vol:03d}.json").write_text(json.dumps({
+            "episode": {"eid": entry["eid"], "title": entry["title"]},
+        }))
+
+    subprocess.run(
+        [sys.executable, "-B", "pipeline/8_proofread.py", "--build-inputs"],
+        cwd=workflow_repo, check=True, capture_output=True, text=True,
+    )
+    proofread_dir = base_dir / "proofread"
+    assert {p.name for p in proofread_dir.iterdir()} == {"001.json", "003.json"}
+    for vol, entry in zip((3, 1), entries):
+        assert json.loads((proofread_dir / f"{vol:03d}.json").read_text()) == {
+            "vol": vol, "description": entry["description"], "items": [],
+        }
+
+    run = _run_workflow(None, manifest.parent)
+    assert run.returncode == 0, run.stderr
+    discovery, *calls = json.loads(run.stdout)
+    assert discovery[0] == "proofread-config"
+    assert json.loads(discovery[1]) == {"baseDir": str(base_dir), "vols": [3, 1]}
+    assert calls == [
+        ["proofread:003", str(proofread_dir / "003.json")],
+        ["proofread:001", str(proofread_dir / "001.json")],
     ]
 
 
