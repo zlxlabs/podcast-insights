@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,10 +19,11 @@ MISMATCH = "EXTRACT_FINGERPRINT_MISMATCH vol=001"
 
 @pytest.fixture
 def extract(tmp_path):
-    transcript = tmp_path / "transcripts/001_本集.txt"
-    transcript.parent.mkdir()
+    base = tmp_path / "data/feihua"
+    transcript = base / "transcripts/001_本集.txt"
+    transcript.parent.mkdir(parents=True)
     transcript.write_text("肥杰：推荐喜顶。\n惠子：同意。\n", encoding="utf-8")
-    out = tmp_path / "extracted/001.json"
+    out = base / "extracted/001.json"
     out.parent.mkdir()
     node = """
 const source = require('node:fs').readFileSync(process.argv[1], 'utf8')
@@ -31,7 +34,7 @@ run({ baseDir: process.argv[2], vols: [1] }, () => {},
   .then(prompts => console.log(JSON.stringify(prompts)))
 """
     prompts = subprocess.run(
-        ["node", "-e", node, str(WORKFLOW), str(tmp_path)],
+        ["node", "-e", node, str(WORKFLOW), str(base)],
         check=True, capture_output=True, text=True,
     )
     prompt, = json.loads(prompts.stdout)
@@ -116,21 +119,85 @@ def test_invalid_or_legacy_output_is_rebuilt(extract, old_output):
     _publish(transcript, out, command, _stage(transcript, command))
 
 
-@pytest.mark.parametrize("failure", ["transcript_changed", "invalid_draft"])
+@pytest.mark.parametrize("trigger", ["legacy", "transcript_changed"])
+def test_reextract_preserves_proofread_through_aggregate(extract, tmp_path, monkeypatch, trigger):
+    transcript, out, command = extract
+    scripts = tmp_path / "pipeline"
+    shutil.copytree(ROOT / "pipeline", scripts)
+    shutil.copytree(ROOT / "config", tmp_path / "config")
+    monkeypatch.chdir(tmp_path.parent)  # Bash 不必从 workflow 的仓库根目录启动
+    env = {**os.environ, "PODCAST": "feihua", "TOTAL": "1"}
+
+    old = _result("旧抽取")
+    old["place"] = [{"name": "喜鼎"}, {"name": "微煌"}]
+    old["media"] = [{"title": "都是他的错"}]
+    if trigger == "transcript_changed":
+        old["transcript_sha256"] = _sha(transcript)
+    out.write_text(json.dumps(old), encoding="utf-8")
+    corrections = [
+        dict(id=cid, old_name=before, new_name=after, confidence=0.95, evidence="作者简介")
+        for cid, before, after in [
+            ("1-place-0", "喜鼎", "喜顶"),
+            ("1-place-1", "微煌", "威皇"),
+            ("1-media-0", "都是他的错", "都是她的错"),
+        ]
+    ]
+    raw = tmp_path / "corrections_raw.json"
+    raw.write_text(json.dumps({"corrections": corrections}), encoding="utf-8")
+    subprocess.run([sys.executable, str(scripts / "8_proofread.py"), "--apply", str(raw)],
+                   env=env, check=True, capture_output=True, text=True)
+    assert json.loads((out.parents[1] / "corrections_applied.json").read_bytes()) == corrections
+    previous = out.read_bytes()
+    corrected = json.loads(previous)
+    assert [i["name"] for i in corrected["place"]] == ["喜顶", "威皇"]
+    assert corrected["media"][0]["title"] == "都是她的错"
+    if trigger == "transcript_changed":
+        assert _run(command).stdout == "VALID\n"
+        transcript.write_text("肥杰：我推荐喜顶。\n", encoding="utf-8")
+
+    stage = _stage(transcript, command)
+    assert out.read_bytes() == previous
+    fresh = _result("新抽取")
+    fresh["place"] = [{"name": "喜鼎"}, {"name": "另一家店"}]
+    fresh["media"] = [{"title": "都是她的错"}]
+    (stage / "result.json").write_text(json.dumps(fresh), encoding="utf-8")
+    published = _run(command, stage)
+    assert (published.returncode, published.stdout) == (0, "OK\n"), published.stderr
+    assert json.loads(out.read_bytes())["episode"]["title"] == "新抽取"
+    assert _run(command).stdout == "VALID\n"
+
+    subprocess.run([sys.executable, str(scripts / "6_aggregate.py")],
+                   env=env, check=True, capture_output=True, text=True)
+    rows = json.loads((out.parents[1] / "recommendations_all.json").read_bytes())["items"]
+    assert {row["id"]: (row["name"], row["item"].get("name_original"),
+                        row["item"].get("name_corrected")) for row in rows} == {
+        "1-place-0": ("喜顶", "喜鼎", True),
+        "1-place-1": ("另一家店", None, None),
+        "1-media-0": ("都是她的错", "都是他的错", True),
+    }
+
+
+@pytest.mark.parametrize("failure", ["transcript_changed", "invalid_draft", "invalid_proofread"])
 def test_failed_publication_preserves_previous_output(extract, failure):
     transcript, out, command = extract
     previous = LEGACY.read_bytes()
     out.write_bytes(previous)
     stage = _stage(transcript, command)
     draft = stage / "result.json"
-    if failure == "transcript_changed":
-        draft.write_text(json.dumps(_result("旧转录稿的抽取")))
-        transcript.write_text("转录稿已被替换。\n", encoding="utf-8")
-    else:
+    if failure == "invalid_draft":
         draft.write_text("{")
+    else:
+        draft.write_text(json.dumps(_result("新抽取")))
+        if failure == "transcript_changed":
+            transcript.write_text("转录稿已被替换。\n", encoding="utf-8")
+        else:
+            (out.parents[1] / "corrections_applied.json").write_text("{", encoding="utf-8")
     rejected = _run(command, stage)
     assert rejected.returncode != 0
     assert "OK" not in rejected.stdout
     if failure == "transcript_changed":
         assert MISMATCH in rejected.stderr
+    elif failure == "invalid_proofread":
+        assert "EXTRACT_PROOFREAD_REAPPLY_FAILED vol=001" in rejected.stderr
+        assert "JSONDecodeError" in rejected.stderr
     assert out.read_bytes() == previous

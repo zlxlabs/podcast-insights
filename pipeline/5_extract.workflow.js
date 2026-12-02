@@ -7,7 +7,7 @@ export const meta = {
 // 本步骤由 Claude Code 的 Workflow 工具运行（不是独立 python 脚本）。
 // 通过 args 传参，便于跨播客复用：
 //   args = { baseDir, hosts, total, vols? }
-//     baseDir : 该播客数据目录绝对路径（含 transcripts/ 与 extracted/）
+//     baseDir : 仓库内 data/<podcast> 的绝对路径（含 transcripts/ 与 extracted/）
 //     hosts   : 主播名数组，如 ["肥杰","惠子"]
 //     total   : 总集数（默认 234）
 //     vols    : 仅处理的集号子集（repair 时用；不传=全量 1..total）
@@ -47,6 +47,40 @@ def load_result(path):
     return result
 
 
+def reapply_proofread(result, out):
+    ledger = out.parents[1] / "corrections_applied.json"
+    try:
+        try:
+            raw = json.loads(ledger.read_text(encoding="utf-8"), parse_constant=reject_constant)
+        except FileNotFoundError:
+            return  # 尚未运行步骤 8
+        if not isinstance(raw, list):
+            raise ValueError(f"expected a corrections array: {ledger}")
+        sys.path.insert(0, str(ledger.parents[2] / "pipeline"))
+        from _proofread import NAME_KEY, apply_corrections, parse_corrections, parse_id
+
+        corrections = parse_corrections(raw)
+        if len(corrections) != len(raw):
+            raise ValueError(f"invalid applied correction: {ledger}")
+        vol = int(out.stem)
+        apply_corrections({vol: result}, corrections)
+        # 抽取也会自行纠错；同一 ID 已是正名时仍应保留原名。
+        for c in corrections:
+            loc = parse_id(c["id"])
+            if not loc or loc[0] != vol:
+                continue
+            _, cat, idx = loc
+            if idx >= len(result[cat]):
+                continue
+            item = result[cat][idx]
+            if item.get(NAME_KEY[cat]) == c["new_name"]:
+                item.setdefault("name_original", c["old_name"])
+                item["name_corrected"] = True
+    except Exception:
+        print(f"EXTRACT_PROOFREAD_REAPPLY_FAILED vol={out.stem}", file=sys.stderr)
+        raise
+
+
 trans, out = map(Path, sys.argv[1:3])
 sources = list(trans.glob(f"{out.stem}_*.txt"))
 if len(sources) != 1:
@@ -78,6 +112,7 @@ else:
         sys.exit(f"{mismatch}: transcript changed during extraction")
     draft = stage / "result.json"
     result = load_result(draft)
+    reapply_proofread(result, out)
     result["transcript_sha256"] = fingerprint
     draft.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     draft.replace(out)
@@ -120,7 +155,7 @@ const RULES = (vol) => {
 第2步：用 Write 把 JSON 写到暂存目录下的 result.json，不要直接写 ${out}。
 - UTF-8，缩进2，中文不要转义成 \\uXXXX。
 - 【JSON 合法性，必须遵守】必须是严格合法 JSON。任何字符串值内部若出现引号，一律改用中文引号「」或『』，绝对禁止裸 ASCII 双引号 "。
-- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误，不要直接覆盖输出。
+- 写完后再次执行第0步的原命令，末尾追加一个参数：用 Shell 引号包好的暂存目录路径。脚本校验 JSON 和转录稿，重放适用的专名校对、写入指纹并原子替换 ${out}；若命令失败，立即停止并报告错误（如有 EXTRACT_PROOFREAD_REAPPLY_FAILED 则附上该标记），不要直接覆盖输出。
 
 只有打印 OK 才报告成功，返回一行纯文本：vol=${vol} place=<数量> product=<数量> media=<数量>（第0步如有指纹不符则附上 EXTRACT_FINGERPRINT_MISMATCH）`
 }
