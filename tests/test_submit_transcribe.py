@@ -142,6 +142,38 @@ def test_rebuilds_both_views_without_credentials(project, complete):
         assert "set TRANSCRIBE_API_BASE and TRANSCRIBE_TOKEN" in result.stderr
 
 
+def test_single_line_txt_titles_survive_restart_without_losing_json_title(project, api):
+    _, data = project
+    _, _, requests, _ = api
+    multi = dict(episode("multi"), title="节目\r\n续行")
+    separators = dict(episode("separators"), title="甲\t乙\u2028丙\u2029丁")
+    empty = dict(episode("empty"), title="")
+    state_path = write_episodes(project, multi, separators, empty)
+    rows = [dict(task_record(ep["eid"], ep["eid"]), status="success", title=ep["title"],
+                 view_url=f"https://fixture/view/{ep['eid']}") for ep in (multi, separators, empty)]
+    original_state = json.dumps({row["eid"]: row for row in rows}).encode()
+    state_path.write_bytes(original_state)
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    expected_txt = ("https://fixture/view/multi\t节目  续行\n"
+                    "https://fixture/view/separators\t甲 乙 丙 丁\n"
+                    "https://fixture/view/empty\t\n").encode()
+
+    first = subprocess.run(**cli(project), capture_output=True, timeout=4)
+
+    assert first.returncode == 0, first.stderr
+    produced_json = view_json.read_bytes()
+    assert json.loads(produced_json) == rows
+    assert view_txt.read_bytes() == expected_txt
+
+    restarted = subprocess.run(**cli(project), capture_output=True, timeout=4)
+
+    assert restarted.returncode == 0, restarted.stderr
+    assert view_json.read_bytes() == produced_json
+    assert view_txt.read_bytes() == expected_txt
+    assert state_path.read_bytes() == original_state
+    assert requests == []
+
+
 def test_views_are_published_by_atomic_replacement(project, monkeypatch):
     root, data = project
     scripts = root / "pipeline"
@@ -228,6 +260,8 @@ def test_txt_only_recovers_234_links_before_polling_inflight(project, api, check
     _, data = project
     base, replies, requests, _ = api
     old = [episode(f"old-{i:03}", day=1 + i % 28) for i in range(234)]
+    old[0]["title"] = "旧\t标题\u2028后\u2029续"
+    old[-1]["title"] = ""
     playlist = old[:-1] + ([episode("new")] if checkpoint else [])
     state_path = write_episodes(project, *playlist)
     original_state = json.dumps({"new": task_record("new", "t")}).encode()
@@ -236,6 +270,7 @@ def test_txt_only_recovers_234_links_before_polling_inflight(project, api, check
     view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
     links = [(f"https://fixture/view/{ep['eid']}", ep["title"]) for ep in old]
     original_links = "".join(f"{url}\t{title}\n" for url, title in links).encode()
+    expected_txt = original_links.replace("旧\t标题\u2028后\u2029续".encode(), "旧 标题 后 续".encode())
     view_txt.write_bytes(b"\n \t\n" + original_links)
     assert not view_json.exists()
     before_poll = []
@@ -252,7 +287,7 @@ def test_txt_only_recovers_234_links_before_polling_inflight(project, api, check
         assert result.returncode == 1 and "GET /api/task/ http=403" in result.stderr
         assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/t")]
         assert requests[0][-1] == state_path.read_bytes() == original_state
-        assert before_poll == [(view_json.read_bytes(), original_links)]
+        assert before_poll == [(view_json.read_bytes(), expected_txt)]
     else:
         assert result.returncode == 0, result.stderr
         assert requests == [] and not state_path.exists()
@@ -260,7 +295,7 @@ def test_txt_only_recovers_234_links_before_polling_inflight(project, api, check
     assert [(row["view_url"], row["title"], row["status"]) for row in rows] == [
         (url, title, "success") for url, title in links]
     assert [row["eid"] for row in rows[:-1]] == [ep["eid"] for ep in old[:-1]]
-    assert view_txt.read_bytes() == original_links
+    assert view_txt.read_bytes() == expected_txt
 
 
 @pytest.mark.parametrize("checkpoint", [True, False], ids=["inflight-checkpoint", "no-checkpoint"])
@@ -311,11 +346,15 @@ def test_partial_json_recovers_txt_history_before_polling(project, api, checkpoi
     else:
         assert result.returncode == 0, result.stderr
         assert requests == [] and not state_path.exists()
-    expected_rows = [dict(eid=row["eid"], view_url=row["view_url"], title=row["title"], status="success")
-                     for row in published[1:]]
-    expected_rows[-1]["eid"] = f"legacy-view:{expected_rows[-1]['view_url']}"
-    expected_rows.append(structured)
+    txt_only = [dict(eid=row["eid"], view_url=row["view_url"], title=row["title"], status="success")
+                for row in published if row["view_url"] != structured["view_url"]]
+    txt_only[-1]["eid"] = f"legacy-view:{txt_only[-1]['view_url']}"
+    expected_urls = list(dict.fromkeys([structured["view_url"], *(row["view_url"] for row in published)]))
+    assert len(expected_urls) == (235 if overlap == "episode" else 234)
+    expected_rows = [structured, *txt_only]
     output = (view_json.read_bytes(), view_txt.read_bytes())
+    assert [row["view_url"] for row in json.loads(output[0])] == expected_urls
+    assert [line.split("\t", 1)[0] for line in output[1].decode().split("\n")[:-1]] == expected_urls
     assert json.loads(output[0]) == expected_rows
     assert output[1] == "".join(f"{row['view_url']}\t{row['title']}\n" for row in expected_rows).encode()
     if checkpoint:
@@ -375,12 +414,15 @@ def test_partial_checkpoint_merges_view_only_and_state_only_successes(project, a
     base, replies, requests, _ = api
     state_path = write_episodes(project, episode("inflight"))
     known = dict(task_record("known", "k", day=2), status="success", view_url="https://fixture/view/k")
-    old = dict(task_record("old", "o"), status="success", view_url="https://fixture/view/o")
+    old = dict(task_record("old", "o", day=3), status="success", view_url="https://fixture/view/o")
+    older = dict(task_record("older", "earliest"), status="success", view_url="https://fixture/view/earliest")
     state_path.write_text(json.dumps({"inflight": task_record("inflight", "t"), "known": known}),
                           encoding="utf-8")
     view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
-    view_json.write_text(json.dumps([old]), encoding="utf-8")
-    view_txt.write_text(f"{old['view_url']}\t{old['title']}\n", encoding="utf-8")
+    view_json.write_text(json.dumps([old, older, dict(old, source="history", title="另一个标题")]),
+                         encoding="utf-8")
+    view_txt.write_text(f"{older['view_url']}\t{older['title']}\n{old['view_url']}\t{old['title']}\n",
+                        encoding="utf-8")
     before_poll = []
 
     def forbidden():
@@ -392,27 +434,35 @@ def test_partial_checkpoint_merges_view_only_and_state_only_successes(project, a
 
     assert result.returncode == 1 and "GET /api/task/ http=403" in result.stderr
     assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/t")]
-    assert before_poll == [(json.dumps([old, known], ensure_ascii=False, indent=2).encode(),
-                            "https://fixture/view/o\t节目 old\nhttps://fixture/view/k\t节目 known\n".encode())]
+    [(published_json, published_txt)] = before_poll
+    assert json.loads(published_json) == [dict(old, source="history"), older, known]
+    assert published_txt == (
+        "https://fixture/view/o\t节目 old\nhttps://fixture/view/earliest\t节目 older\n"
+        "https://fixture/view/k\t节目 known\n").encode()
 
 
+@pytest.mark.parametrize("same_url", [False, True], ids=["new-url", "same-url"])
 @pytest.mark.parametrize(("checkpoint", "legacy"), [
     ("inflight", False), ("inflight", True), ("submitting", False), ("failed", False),
 ], ids=["inflight-with-eid", "inflight-legacy", "submitting", "failed"])
-def test_existing_link_remains_until_same_episode_succeeds(project, api, checkpoint, legacy):
+def test_success_updates_its_url_without_removing_same_episode_history(project, api, checkpoint, legacy, same_url):
     _, data = project
     base, replies, requests, _ = api
     state_path = write_episodes(project, episode("a"))
     task = task_record("a", "new")
     initial = task if checkpoint == "inflight" else dict(intent_record("a"), status=checkpoint)
     state_path.write_text(json.dumps({"a": initial}), encoding="utf-8")
-    old = dict(task_record("a", "old"), status="success", view_url="https://fixture/view/old")
+    new_url = f"{base}/view/view-new"
+    old = dict(task_record("a", "old"), status="success", source="history",
+               view_url=new_url if same_url else "https://fixture/view/old")
+    txt_only = dict(eid="a", status="success", view_url="https://fixture/view/txt", title=old["title"])
     row = dict(old)
     if legacy:
         del row["eid"]
     view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
     view_json.write_text(json.dumps([row]), encoding="utf-8")
-    view_txt.write_text(f"{old['view_url']}\t{old['title']}\n", encoding="utf-8")
+    original_txt = f"{old['view_url']}\t旧标题\n{txt_only['view_url']}\t{txt_only['title']}\n".encode()
+    view_txt.write_bytes(original_txt)
     observed = []
 
     def reply_with_views(reply):
@@ -434,12 +484,23 @@ def test_existing_link_remains_until_same_episode_succeeds(project, api, checkpo
         ("GET", "/api/task/new"),
     ]
     assert json.loads(requests[-1][-1]) == {"a": task}
+    historical = [old, txt_only]
     assert [(json.loads(js), txt) for js, txt in observed] == [
-        ([old], f"{old['view_url']}\t{old['title']}\n".encode())] * 2
-    new = dict(task, status="success", view_url=f"{base}/view/view-new")
-    assert json.loads(state_path.read_bytes()) == {"a": new}
-    assert json.loads(view_json.read_bytes()) == [new]
-    assert view_txt.read_bytes() == f"{new['view_url']}\t{new['title']}\n".encode()
+        (historical, "".join(f"{row['view_url']}\t{row['title']}\n" for row in historical).encode())] * 2
+    new = dict(task, status="success", view_url=new_url)
+    final_state = state_path.read_bytes()
+    assert json.loads(final_state) == {"a": new}
+    expected = [{**old, **new}, txt_only] if same_url else [*historical, new]
+    final_json, final_txt = view_json.read_bytes(), view_txt.read_bytes()
+    assert json.loads(final_json) == expected
+    assert final_txt == "".join(f"{row['view_url']}\t{row['title']}\n" for row in expected).encode()
+
+    restarted = subprocess.run(**cli(project), capture_output=True, timeout=4)
+
+    assert restarted.returncode == 0, restarted.stderr
+    assert json.loads(view_json.read_bytes()) == expected
+    assert view_txt.read_bytes() == final_txt
+    assert state_path.read_bytes() == final_state
 
 
 @pytest.mark.parametrize(("damaged", "key"), [
@@ -539,31 +600,36 @@ def test_duplicate_state_key_preserves_state_and_views(project, damaged, key):
     assert view_txt.read_bytes() == b"previous view\n"
 
 
-@pytest.mark.parametrize("checkpoint", [False, True], ids=["no-checkpoint", "with-checkpoint"])
-@pytest.mark.parametrize("bad_base", ["not-a-url", "ftp://fixture", "https:///path", "https://fixture:bad",
-                                     "https://<your-transcribe-host>", "#view", "#"],
-                         ids=["not-url", "wrong-scheme", "no-host", "invalid-port",
-                              "placeholder-host", "fragment", "empty-fragment"])
+@pytest.mark.parametrize("checkpoint", [None, b"{}\n", b'{"truncated":'],
+                         ids=["no-checkpoint", "with-checkpoint", "unreadable-checkpoint"])
+@pytest.mark.parametrize("bad_base", ["not-a-url", "ftp://fixture", "https:///path", "https://:80",
+                                     "https://fixture:bad", "https://fixture:65536", "https://fixture:",
+                                     "https://<your-transcribe-host>", "{base}/path>", " {base}",
+                                     "{base}#view", "{base}#", "{base}?", "{base}?tenant=demo"],
+                         ids=["not-url", "wrong-scheme", "no-host", "empty-host-with-port",
+                              "invalid-port", "out-of-range-port", "empty-port", "placeholder-host",
+                              "angle-in-path", "leading-space", "fragment", "empty-fragment", "empty-query",
+                              "tenant-query"])
 def test_invalid_api_base_halts_before_writing_intent_or_views(project, api, checkpoint, bad_base):
     _, data = project
     base, _, requests, _ = api
-    if bad_base.startswith("#"):
-        bad_base = base + bad_base
+    bad_base = bad_base.format(base=base)
     state_path = write_episodes(project, episode("a"))
-    if checkpoint:
-        state_path.write_bytes(b"{}\n")
+    if checkpoint is not None:
+        state_path.write_bytes(checkpoint)
     views = {data / "episodes" / "view_urls.json": b'[{"view_url":"https://fixture/view/old"}]\n',
              data / "episodes" / "view_urls.txt": b"https://fixture/view/old\t\n"}
     for path, content in views.items():
         path.write_bytes(content)
 
-    result = subprocess.run(**cli(project, bad_base, https_proxy=base), capture_output=True, timeout=4)
+    result = subprocess.run(**cli(project, bad_base, http_proxy=base, https_proxy=base),
+                            capture_output=True, timeout=4)
 
     assert result.returncode == 1
     assert "invalid TRANSCRIBE_API_BASE" in result.stderr
     assert requests == []
-    if checkpoint:
-        assert state_path.read_bytes() == b"{}\n"
+    if checkpoint is not None:
+        assert state_path.read_bytes() == checkpoint
     else:
         assert not state_path.exists()
     assert {path: path.read_bytes() for path in views} == views

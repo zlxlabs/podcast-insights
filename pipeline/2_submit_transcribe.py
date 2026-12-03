@@ -58,10 +58,11 @@ def is_http_url(url):
         return False
     try:
         parts = urlsplit(url)
-        parts.port  # urlsplit 本身不检查端口格式和范围。
+        port = parts.port  # urlsplit 本身不检查端口格式和范围。
+        return (parts.scheme in ("http", "https") and bool(parts.hostname)
+                and (port is not None or not parts.netloc.endswith(":")))
     except ValueError:
         return False
-    return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
 def api_post(path, body):
@@ -156,9 +157,10 @@ def read_txt_views():
         line = line.removesuffix("\r")
         if not line.strip():
             continue
-        url, tab, title = line.partition("\t")
-        if not tab or not is_http_url(url):
+        fields = line.split("\t", 1)
+        if len(fields) != 2 or not is_http_url(fields[0]):
             raise SystemExit(f"{error}: invalid record line={number}")
+        url, title = fields
         rows.append({"view_url": url, "title": title})
     return rows
 
@@ -178,7 +180,7 @@ def recover_view_eids(rows, episodes, explicit_eids, *fields):
                 eid = episode_by_metadata[key]
             if eid is None or eid in explicit_eids:
                 eid = f"legacy-view:{row['view_url']}"
-        yield eid, dict(row, eid=eid, status="success")
+        yield dict(row, eid=eid, status="success")
 
 
 def merge_existing_views(state, episodes):
@@ -197,22 +199,21 @@ def merge_existing_views(state, episodes):
             raise SystemExit(f"{error}: invalid record index={index}")
         if "eid" in row:
             eid = row["eid"]
-            if not isinstance(eid, str) or not eid.strip() or eid in explicit_eids:
-                raise SystemExit(f"{error}: invalid or duplicate eid at index={index}")
+            if not isinstance(eid, str) or not eid.strip():
+                raise SystemExit(f"{error}: invalid eid at index={index}")
             explicit_eids.add(eid)
 
     txt_rows = read_txt_views()
-    # JSON 优先；旧 JSON 用标题和日期，TXT 仅用唯一标题匹配，不补造日期。
+    # URL 是投影的身份，eid 只用于恢复检查点。先保留 JSON 顺序和字段，再补 TXT。
     existing_views = {}
-    for eid, view in recover_view_eids(rows, episodes, explicit_eids, "title", "pubDate"):
-        existing_views.setdefault(eid, view)
-    json_urls = {view["view_url"] for view in existing_views.values()}
+    for view in recover_view_eids(rows, episodes, explicit_eids, "title", "pubDate"):
+        url = view["view_url"]
+        existing_views[url] = {**view, **existing_views.get(url, {})}
     json_count = len(existing_views)
-    for eid, view in recover_view_eids(txt_rows, episodes, set(), "title"):
-        if view["view_url"] not in json_urls:
-            existing_views.setdefault(eid, view)
-    for eid, view in existing_views.items():
-        state.setdefault(eid, view)
+    for view in recover_view_eids(txt_rows, episodes, set(), "title"):
+        existing_views.setdefault(view["view_url"], view).setdefault("title", view["title"])
+    for view in existing_views.values():
+        state.setdefault(view["eid"], view)
     return existing_views, len(existing_views) > json_count
 
 
@@ -243,13 +244,16 @@ def submit(ep):
 
 
 def write_outputs(state, existing_views):
-    # 检查点跟踪新任务；旧链接在收到新 success 前仍是已发布的结果。
-    views = {eid: record for eid, record in state.items() if record["status"] == "success"}
-    for eid, view in existing_views.items():
-        views.setdefault(eid, view)
-    ok = sorted(views.values(), key=lambda x: x.get("pubDate", ""))
+    # 成功回执只更新同一 URL；本轮已发布的链接也留在原位置。
+    successes = (record for record in state.values() if record["status"] == "success")
+    for record in sorted(successes, key=lambda x: x.get("pubDate", "")):
+        url = record["view_url"]
+        existing_views[url] = {**existing_views.get(url, {}), **record}
+    ok = list(existing_views.values())
     C.atomic_write_text(VIEW_JSON, json.dumps(ok, ensure_ascii=False, indent=2))
-    C.atomic_write_text(VIEW_TXT, "".join(f"{v['view_url']}\t{v.get('title','')}\n" for v in ok))
+    single_line = str.maketrans("\r\n\t\u2028\u2029", "     ")
+    C.atomic_write_text(VIEW_TXT, "".join(
+        f"{v['view_url']}\t{v.get('title', '').translate(single_line)}\n" for v in ok))
 
 
 def require_submit_confirmation(eids):
@@ -264,8 +268,9 @@ def main():
                         help="after manual verification, retry episodes left in submitting")
     retry_unknown = parser.parse_args().retry_unknown
     if API_BASE_SETTING is not None and (
-            not is_http_url(API_BASE) or any(char in API_BASE for char in "<>#")):
-        raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host and no fragment")
+            any(char in API_BASE_SETTING for char in "?#<>") or not is_http_url(API_BASE_SETTING)):
+        raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host and port, "
+                         "without query, fragment, angle brackets or whitespace")
     loaded_state = load_state()
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
