@@ -1,14 +1,73 @@
 export const meta = {
-  name: 'feihua-proofread',
+  name: 'podcast-proofread',
   description: '用每集作者手写 description 校对 ASR 听岔的店名/地名/物品名',
   phases: [{ title: 'Proofread', detail: '逐集对照描述纠错名字' }],
 }
 
 // 每集一个 agent：读取该集 proofread 输入（描述 + 抽出的名字/quote），
 // 找出 ASR 明显听岔、且描述或 quote 上下文能定正的名字。保守：拿不准就不改。
-const HOME = process.env.HOME
-if (!HOME) throw new Error('HOME environment variable is required')
-const ROOT = HOME + '/projects/personal/podcast-insights'
+// Workflow 沙箱不能直接读文件；缺少参数时由一个 agent 在当前仓库执行只读探查。
+// baseDir 可覆盖数据目录；显式传 vols 或 total 选集，否则按清单原序调度。
+let { baseDir, total, vols: selectedVols } = args ?? {}
+if (Array.isArray(args)) selectedVols = args
+else if (typeof args === 'string' && args.trim()) {
+  selectedVols = args.split(',').map((s) => parseInt(s.trim(), 10)).filter(Number.isFinite)
+}
+const discoverVols = total === undefined && selectedVols === undefined
+if (baseDir === undefined || discoverVols) {
+  const config = await agent(`在当前仓库用 Bash 原样执行以下命令。成功时原样返回 stdout 的 JSON，失败时返回 {}；不要猜测配置。
+\`\`\`bash
+root=$(git rev-parse --show-toplevel) && cd "$root" && PYTHONPATH="$PWD/pipeline" python3 -B - <<'PY'
+import json
+import os
+import re
+from pathlib import Path
+from _common import data_dir, load_dotenv
+
+base_dir = ${typeof baseDir === 'string' ? JSON.stringify(baseDir) : 'None'}
+if base_dir is None:
+    load_dotenv()
+    podcast = os.environ.get("PODCAST", "").strip()
+    if not podcast:
+        raise SystemExit("PODCAST is missing")
+    base_dir = data_dir(podcast)
+config = {"baseDir": str(base_dir)}
+if ${discoverVols ? 'True' : 'False'}:
+    episodes = json.loads((Path(base_dir) / "episodes" / "episodes.json").read_text(encoding="utf-8"))
+    if not isinstance(episodes, list) or not episodes:
+        raise SystemExit("episodes.json must contain a non-empty list")
+    vols = []
+    for episode in episodes:
+        # 与 8_proofread.py 的 load_extracted 一致：显式集号优先，否则从标题取 VOL。
+        vol = episode.get("vol")
+        if not vol and (match := re.search(r"VOL\\.?\\s*(\\d+)", episode.get("title") or "", re.I)):
+            vol = int(match.group(1))
+        if vol:
+            vols.append(int(vol))
+    if not vols:
+        raise SystemExit("episodes.json has no episode numbers")
+    config["vols"] = vols
+print(json.dumps(config))
+PY
+\`\`\``, {
+    label: 'proofread-config',
+    schema: {
+      type: 'object',
+      properties: {
+        baseDir: { type: 'string' },
+        vols: { type: 'array', items: { type: 'integer' } },
+      },
+    },
+  })
+  if (baseDir === undefined) baseDir = config?.baseDir
+  if (discoverVols) selectedVols = config?.vols
+}
+if (typeof baseDir !== 'string' || !baseDir.startsWith('/') ||
+    (selectedVols === undefined
+      ? !Number.isSafeInteger(total) || total < 1
+      : !Array.isArray(selectedVols) || (discoverVols && selectedVols.length === 0))) {
+  throw new Error('PROOFREAD_CONFIG_MISSING: set PODCAST and provide episodes/episodes.json, or pass args.baseDir and args.total or args.vols')
+}
 
 const SCHEMA = {
   type: 'object',
@@ -33,16 +92,12 @@ const SCHEMA = {
   required: ['corrections'],
 }
 
-// args 可能以数组、逗号串或对象({vols:[...]})传入，统一归一为整数数组；缺省=全量 1..234
-const vols = Array.isArray(args) ? args
-  : (args && Array.isArray(args.vols)) ? args.vols
-  : (typeof args === 'string' && args.trim()) ? args.split(',').map((s) => parseInt(s.trim(), 10)).filter(Number.isFinite)
-  : Array.from({ length: 234 }, (_, i) => i + 1)
+const vols = selectedVols ?? Array.from({ length: total }, (_, i) => i + 1)
 log(`校对 ${vols.length} 集`)
 
 const prompt = (vol) => {
-  const f = `${ROOT}/data/feihua/proofread/${String(vol).padStart(3, '0')}.json`
-  return `你是中文播客《肥话连篇》的校对。先用 Read 工具读取这个文件：
+  const f = `${baseDir}/proofread/${String(vol).padStart(3, '0')}.json`
+  return `你是这档中文播客的校对。先用 Read 工具读取这个文件：
 ${f}
 
 文件内含该集作者手写的 description（拼写可信）和一组从语音转写(ASR)里抽出的推荐条目，
