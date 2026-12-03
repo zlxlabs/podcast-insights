@@ -197,6 +197,36 @@ def test_fetch_preserves_normalized_transcript_until_forced(project, http_transc
     assert target.read_bytes() == refreshed
 
 
+@pytest.mark.parametrize("identity", [{}, {"eid": None}, {"eid": ""}],
+                         ids=["missing-eid", "null-eid", "empty-eid"])
+def test_fetch_reuses_normalized_transcript_for_legacy_source(project, http_transcript, identity):
+    base, payloads, paths = http_transcript
+    raw = "误写：推荐。\n".encode()
+    payloads.extend([("text/plain", raw)] * 3)
+    source = {"title": "VOL.1 节目", "view_url": "https://fixture.invalid/view/token-1"}
+    (project / "episodes/view_urls.json").write_text(json.dumps([source | identity]), encoding="utf-8")
+    target = project / "transcripts/001_节目.txt"
+    meta = target.parent / ".transcript_meta.json"
+    result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == raw
+    metadata = meta.read_bytes()
+    assert json.loads(metadata) == {target.name: source | {"eid": None}}
+
+    result = run(project, "4_normalize_names", "--apply")
+    assert result.returncode == 0, result.stderr
+    normalized = "规范名：推荐。\n".encode()
+    assert target.read_bytes() == normalized
+
+    for env in ({"VIEW_API_BASE": base}, {}):
+        result = run(project, "3_fetch_calibrated", **env)
+        assert result.returncode == 0, result.stderr
+        assert paths == ["/view/token-1?raw=calibrated"]
+        assert target.read_bytes() == normalized
+        assert meta.read_bytes() == metadata
+        assert set(target.parent.iterdir()) == {target, meta}
+
+
 @pytest.mark.parametrize("title", ["补齐节目", "VOL.1 补齐节目"], ids=["unnumbered", "vol-1"])
 def test_fetch_does_not_skip_after_unnumbered_episode_order_shifts(project, http_transcript, title):
     base, payloads, paths = http_transcript
@@ -262,6 +292,7 @@ def test_fetch_rejects_invalid_response_and_preserves_old_bytes(project, http_tr
     assert set(target.parent.iterdir()) == {target}
 
 
+@pytest.mark.parametrize("identity", [{"eid": "ep-1"}, {}], ids=["with-eid", "legacy"])
 @pytest.mark.parametrize("change", [
     {"eid": "ep-2", "title": "城市:散步", "view_url": "https://fixture.invalid/view/token-2"},
     {"title": "城市:散步"},
@@ -269,13 +300,13 @@ def test_fetch_rejects_invalid_response_and_preserves_old_bytes(project, http_tr
     {"view_url": "https://fixture.invalid/view/token-2"},
     None,
 ], ids=["sanitized-collision", "title-only", "eid-only", "view-url-only", "missing-metadata"])
-def test_fetch_refreshes_same_filename_without_matching_source(project, http_transcript, change):
+def test_fetch_refreshes_same_filename_without_matching_source(project, http_transcript, change, identity):
     base, payloads, paths = http_transcript
     feed = project / "episodes/view_urls.json"
     target = project / "transcripts/001_城市_散步.txt"
     meta = target.parent / ".transcript_meta.json"
     old, new = "旧稿\n".encode(), "新稿\n".encode()
-    first = {"eid": "ep-1", "title": "城市/散步", "view_url": "https://fixture.invalid/view/token-1"}
+    first = {"title": "城市/散步", "view_url": "https://fixture.invalid/view/token-1"} | identity
     if change is None:
         target.write_bytes(old)  # 旧版本已下载，但未记录来源。
         before = None
@@ -306,7 +337,7 @@ def test_fetch_refreshes_same_filename_without_matching_source(project, http_tra
     assert refreshed.returncode == 0, refreshed.stderr
     assert paths == initial_paths + [request, request]
     assert target.read_bytes() == new
-    assert json.loads(meta.read_bytes()) == {target.name: current}
+    assert json.loads(meta.read_bytes()) == {target.name: {"eid": None} | current}
     assert set(target.parent.iterdir()) == {target, meta}
 
 
@@ -314,8 +345,17 @@ def test_fetch_refreshes_same_filename_without_matching_source(project, http_tra
     ("text/html", b"<title>Bad gateway</title>", "unexpected content type 'text/html'"),
     ("application/xhtml+xml", b"upstream error", "unexpected content type 'application/xhtml+xml'"),
     ("application/json", b'{"error":"upstream error"}', "unexpected content type 'application/json'"),
-    *[("text/plain", marker + b">error", "HTML/XML response") for marker in (
-        b" \n<!DOCtype HTML", b"\t<HtMl", b" <HeAd", b" <BoDy", b"\xef\xbb\xbf <?XML", b" <Error",
+    pytest.param("text/plain", b"<title>502 Bad Gateway</title>", "HTML/XML response", id="title"),
+    pytest.param("text/plain", b"<h1>502 Bad Gateway</h1><hr>", "HTML/XML response", id="h1"),
+    pytest.param("text/plain", b"<!-- comment -->\n<!DOCTYPE html><html>error</html>",
+                 "HTML/XML response", id="comment-doctype"),
+    pytest.param("text/plain", b"\xef\xbb\xbf \n<!-- cached\nerror -->  <!-- another -->\n<PRE>error</PRE>",
+                 "HTML/XML response", id="multiple-comments"),
+    *[pytest.param("text/plain", marker + b">error", "HTML/XML response", id=tag) for tag, marker in (
+        ("doctype", b" \n<!DOCtype HTML"), ("html", b"\t<HtMl"), ("head", b" <HeAd"),
+        ("body", b" <BoDy"), ("xml", b"\xef\xbb\xbf <?XML"), ("error", b" <Error"),
+        ("h6", b"<H6"), ("div", b"<div id='error'"), ("paragraph", b"<p"), ("center", b"<center"),
+        ("script", b"<script"), ("style", b"<style"), ("meta", b"<meta"),
     )],
 ])
 def test_fetch_rejects_error_page_before_publishing_or_archiving(project, http_transcript,

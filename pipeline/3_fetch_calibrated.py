@@ -8,7 +8,8 @@
 view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSCRIBE_API_BASE）。
 
 用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py [--force]
-默认保留同源（eid、原题、view_url 均相同）的有效转录稿；--force 强制刷新。
+默认保留同源的有效转录稿（eid、原题、view_url 均相同；无 eid 时原题和链接均须非空）；
+--force 强制刷新。
 同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录，不参与下游按编号匹配。
 """
 import argparse
@@ -36,8 +37,12 @@ API_BASE = (os.environ.get("VIEW_API_BASE")
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 VOL_RE = re.compile(r'VOL[._]?\s*0*(\d+)', re.IGNORECASE)
-MARKUP_START = re.compile(r'[\s\ufeff]*<(?:!doctype|html|head|body|\?xml|error|errorresponse)\b',
-                          re.IGNORECASE)
+LEADING_COMMENT = re.compile(r'[\s\ufeff]*<!--.*?-->', re.DOTALL)
+MARKUP_START = re.compile(
+    r'[\s\ufeff]*<(?:!doctype|\?xml|html|head|title|body|h[1-6]|div|p|pre|center|'
+    r'script|style|meta|link|hr|br|error|errorresponse)(?=[\s/>?]|$)',
+    re.IGNORECASE,
+)
 
 
 def vol_num(title, fallback):
@@ -67,7 +72,10 @@ def fetch_calibrated(token, filename):
         text = r.read().decode("utf-8")
     if not text.strip():
         raise SystemExit(f"[fatal] {filename}: code={code} len={len(text)}")
-    if MARKUP_START.match(text):
+    start = 0
+    while comment := LEADING_COMMENT.match(text, start):
+        start = comment.end()
+    if MARKUP_START.match(text, start):
         raise SystemExit(f"[fatal] {filename}: HTML/XML response is not a transcript")
     return text
 
@@ -95,8 +103,11 @@ def main():
         title = row.get("title", "")
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
         source = {key: row.get(key) for key in ("eid", "title", "view_url")}
+        if source["eid"] == "":
+            source["eid"] = None
         view_url = source["view_url"]
-        same_source = (source["eid"] and view_url and source["title"] is not None
+        same_source = (view_url and source["title"] is not None
+                       and (source["eid"] is not None or source["title"])
                        and metadata.get(fpath.name) == source)
         # 无 VOL 的序号会漂移；编号相同不能证明是同一期。
         displaced = sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
