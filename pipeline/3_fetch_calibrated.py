@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from pathlib import Path
 
 import _common as C
@@ -111,14 +112,18 @@ def main():
     args = parser.parse_args()
     rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
-    # 只有在清单中确实找得到当前成功链接时，才忽略同集历史链接。
+    # 先保留历史来源歧义，再按成功检查点筛选；否则旧正文可能被误标为当前链接。
+    urls_by_eid = defaultdict(set)
     current_views = {}
     for row in rows:
         eid, url = row.get("eid"), row.get("view_url")
+        if not eid or not isinstance(url, str) or not url.strip():
+            continue
+        urls_by_eid[eid].add(url)
         record = state.get(eid, {})
-        if (record.get("status") == "success" and isinstance(url, str) and url.strip()
-                and record.get("view_url") == url):
+        if record.get("status") == "success" and record.get("view_url") == url:
             current_views[eid] = url
+    ambiguous_eids = {eid for eid, urls in urls_by_eid.items() if len(urls) > 1}
 
     by_vol = {}
     for i, row in enumerate(rows, 1):
@@ -145,7 +150,8 @@ def main():
         if not args.force:
             # 整批回填后再下载，避免刷新中途失败留下只迁移了一部分的侧车。
             for num, (fpath, source) in by_vol.items():
-                if (has_source(source) and not displaced_transcripts(num, fpath)
+                if (source["eid"] not in ambiguous_eids and has_source(source)
+                        and not displaced_transcripts(num, fpath)
                         and read_valid_transcript(fpath) is not None):
                     metadata[fpath.name] = source
             # 只扫描能匹配清单命名的活动稿；同一集号已在清单中时不信任错名旧稿。
@@ -178,7 +184,8 @@ def main():
         displaced = displaced_transcripts(num, fpath)
         reuse = not args.force and same_source and read_valid_transcript(fpath) is not None
         promote = False
-        if (not args.force and fpath.name not in metadata and has_source(source)
+        if (not args.force and source["eid"] not in ambiguous_eids
+                and fpath.name not in metadata and has_source(source)
                 and not displaced and fpath.name in legacy_unlisted):
             body = read_valid_transcript(fpath)
             promote = (body is not None

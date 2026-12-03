@@ -66,13 +66,24 @@ def is_http_url(url):
         return False
 
 
+def read_api_json(response, endpoint):
+    error = f"[fatal] invalid_transcribe_response: {endpoint}"
+    try:
+        payload = json.loads(response.read())
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise SystemExit(f"{error}: expected valid JSON") from e
+    if not isinstance(payload, dict):
+        raise SystemExit(f"{error}: expected a JSON object")
+    return payload
+
+
 def api_post(path, body):
     req = urllib.request.Request(
         API_BASE + path, data=json.dumps(body).encode(), method="POST",
         headers={**AUTH, "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return r.status, json.loads(r.read().decode())
+            return r.status, read_api_json(r, f"POST {path}")
     except urllib.error.HTTPError as e:
         e.close()
         return e.code, None
@@ -84,8 +95,7 @@ def api_status(task_id):
     req = urllib.request.Request(API_BASE + f"/api/task/{task_id}", headers=AUTH)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            d = json.loads(r.read().decode())
-            return d.get("data", d).get("status", "?")
+            payload = read_api_json(r, "GET /api/task/")
     except urllib.error.HTTPError as e:
         with e:
             if e.code == 404:
@@ -98,8 +108,17 @@ def api_status(task_id):
         if e.code in GLOBAL_HTTP_ERRORS:
             raise SystemExit(f"[fatal] transcribe_global_http_error: GET /api/task/ http={e.code}") from e
         return "poll_err"
-    except Exception:
+    except (OSError, IncompleteRead):
         return "poll_err"
+
+    error = "[fatal] invalid_transcribe_response: GET /api/task/"
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise SystemExit(f"{error}: expected a data object")
+    status = data.get("status")
+    if not isinstance(status, str) or not status.strip():
+        raise SystemExit(f"{error}: expected a non-empty data.status string")
+    return status
 
 
 def read_strict_json(path, kind):
@@ -186,32 +205,33 @@ def read_txt_views(json_rows, episodes):
 
 
 def recover_view_eids(rows, episodes, explicit_eids, *fields, single_line_titles=False):
-    def metadata(row, normalize):
-        return tuple(row.get(field, "").translate(SINGLE_LINE_TITLE) if normalize and field == "title"
-                     else row.get(field, "") for field in fields)
+    def metadata(row):
+        return tuple(row.get(field, "") for field in fields)
 
-    indexes = []
-    for normalize in (False, True) if single_line_titles else (False,):
-        keys = [metadata(ep, normalize) for ep in episodes]
-        indexes.append((normalize, dict(zip(keys, episodes)), Counter(keys),
-                        Counter(metadata(row, normalize) for row in rows)))
+    episodes_by_metadata = defaultdict(dict)
+    for episode in episodes:
+        key = metadata(episode)
+        episodes_by_metadata[key][episode["eid"]] = episode
+        if single_line_titles:
+            # TXT 只有标题：精确标题和单行化标题必须共享候选集合。
+            normalized = (key[0].translate(SINGLE_LINE_TITLE),)
+            episodes_by_metadata[normalized][episode["eid"]] = episode
+    view_counts = Counter(map(metadata, rows))
     for row in rows:
         eid = row.get("eid")
         if eid is None:
-            for normalize, episode_by_metadata, episode_counts, view_counts in indexes:
-                key = metadata(row, normalize)
-                if all(key) and episode_counts[key] == view_counts[key] == 1:
-                    episode = episode_by_metadata[key]
-                    eid = episode["eid"]
-                    if normalize and eid not in explicit_eids:
-                        row = dict(row, title=episode["title"])
-                    break
+            key = metadata(row)
+            candidates = episodes_by_metadata.get(key, {})
+            if all(key) and len(candidates) == view_counts[key] == 1:
+                eid, episode = next(iter(candidates.items()))
+                if single_line_titles and eid not in explicit_eids:
+                    row = dict(row, title=episode["title"])
             if eid is None or eid in explicit_eids:
                 eid = f"legacy-view:{row['view_url']}"
         yield dict(row, eid=eid, status="success")
 
 
-def merge_existing_views(state, episodes):
+def merge_existing_views(episodes, *, state_missing):
     try:
         rows = read_strict_json(VIEW_JSON, "views")
     except FileNotFoundError:
@@ -219,7 +239,7 @@ def merge_existing_views(state, episodes):
     error = f"[fatal] corrupt_transcribe_views: {VIEW_JSON}"
     if not isinstance(rows, list):
         raise SystemExit(f"{error}: expected an array")
-    explicit_eids = set()
+    explicit_urls = {}
     by_url = {}
     for index, row in enumerate(rows):
         if (not isinstance(row, dict)
@@ -233,7 +253,9 @@ def merge_existing_views(state, episodes):
         first = by_url.get(url, {})
         merged = {**row, **first}
         if eid and not eid.startswith("legacy-view:"):
-            explicit_eids.add(eid)
+            if explicit_urls.setdefault(eid, url) != url and state_missing:
+                raise SystemExit(f"[fatal] ambiguous_transcribe_view_recovery: eid={eid!r} has multiple "
+                                 f"view URLs in {VIEW_JSON}, but {STATE} is missing")
             if not first.get("eid") or first["eid"].startswith("legacy-view:"):
                 merged["eid"] = eid
         by_url[url] = merged
@@ -241,11 +263,9 @@ def merge_existing_views(state, episodes):
     txt_rows = read_txt_views(rows, episodes)
     # URL 是投影的身份，eid 只用于恢复检查点。先保留 JSON 顺序和字段，再补 TXT。
     existing_views = {view["view_url"]: view for view in
-                      recover_view_eids(by_url.values(), episodes, explicit_eids, "title", "pubDate")}
+                      recover_view_eids(by_url.values(), episodes, explicit_urls.keys(), "title", "pubDate")}
     for view in recover_view_eids(txt_rows, episodes, set(), "title", single_line_titles=True):
         existing_views.setdefault(view["view_url"], view).setdefault("title", view["title"])
-    for view in existing_views.values():
-        state.setdefault(view["eid"], view)
     needs_rewrite = len(existing_views) > len(by_url) or len(by_url) < len(rows) or any(
         "\n" in view["title"] for view in txt_rows)
     return existing_views, needs_rewrite
@@ -259,22 +279,29 @@ def submit(ep):
     """提交一集。注意：API 返回 HTTP 200，业务码在 body.code（200/202 为受理）。"""
     code, payload = api_post("/api/transcribe", {
         "url": ep["episode_url"], "use_speaker_recognition": True})
-    biz = payload.get("code") if isinstance(payload, dict) else None
     if code in GLOBAL_HTTP_ERRORS:
         return "global_error", code
     if code == 0:
         require_submit_confirmation({ep["eid"]})
+    error = "[fatal] invalid_transcribe_response: POST /api/transcribe"
+    biz = payload.get("code") if 200 <= code < 300 else None
+    if 200 <= code < 300 and type(biz) is not int:
+        raise SystemExit(f"{error}: expected an integer code")
     if code == 503 or biz == 503:
         return "backpressure", None
-    if 400 <= code < 500 or (type(biz) is int and biz not in (200, 202)):
+    if 400 <= code < 500 or (biz is not None and biz not in (200, 202)):
         print(f"    submit rejected: eid={ep['eid']} http={code} biz={biz}")
         return "rejected", None
-    if 200 <= code < 300 and biz in (200, 202):
-        data = payload["data"]
-        task_id, view_token = data["task_id"], data["view_token"]
-        if all(isinstance(value, str) and value for value in (task_id, view_token)):
-            return "accepted", (task_id, view_token)
-    raise RuntimeError(f"unexpected transcribe response: http={code} biz={biz}")
+    if biz not in (200, 202):
+        raise SystemExit(f"{error}: unexpected HTTP status {code}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise SystemExit(f"{error}: expected a data object")
+    task_id, view_token = data.get("task_id"), data.get("view_token")
+    for field, value in (("task_id", task_id), ("view_token", view_token)):
+        if not isinstance(value, str) or not value.strip():
+            raise SystemExit(f"{error}: expected a non-empty data.{field} string")
+    return "accepted", (task_id, view_token)
 
 
 def write_outputs(state, existing_views):
@@ -309,7 +336,9 @@ def main():
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
-    existing_views, needs_rewrite = merge_existing_views(state, eps)
+    existing_views, needs_rewrite = merge_existing_views(eps, state_missing=loaded_state is None)
+    for view in existing_views.values():
+        state.setdefault(view["eid"], view)
     if loaded_state is not None or needs_rewrite or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
         write_outputs(state, existing_views)
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
