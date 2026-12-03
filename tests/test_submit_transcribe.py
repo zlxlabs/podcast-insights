@@ -749,7 +749,10 @@ def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(projec
     assert produced.returncode == 0, produced.stderr
     checkpoint = state_path.read_bytes()
     current = dict(task, status="success", view_url=f"{base}/view/view-current")
-    assert json.loads(checkpoint) == {"a": current}
+    expected_state = {"a": current}
+    if legacy:
+        expected_state[old_row["eid"]] = old_row
+    assert json.loads(checkpoint) == expected_state
     assert json.loads(view_json.read_bytes()) == [old_row, current]
     # 模拟步骤 2 在新检查点落盘后、旧清单被替换前退出。
     view_json.write_bytes(old_projection[0])
@@ -795,6 +798,8 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(proje
     meta.unlink()  # 模拟仍有真实旧稿、但缺少来源侧车的旧版本工作目录。
 
     if legacy_unlisted:
+        # 模拟还没有步骤 2 检查点的旧目录；保留成功检查点时空清单会被判过期。
+        state_path.unlink()
         view_json.write_bytes(b"[]")
         migrated = subprocess.run(**fetch)
         assert migrated.returncode == 0, migrated.stderr
