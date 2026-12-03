@@ -29,9 +29,10 @@ def project(tmp_path):
 
 
 def run(data, step, *args, **env):
+    env = {key: value for key, value in {"PODCAST": "stub", **env}.items() if value is not None}
     return subprocess.run(
         [sys.executable, f"pipeline/{step}.py", *args], cwd=data.parents[1],
-        env={"PODCAST": "stub", **env}, capture_output=True, text=True, timeout=10,
+        env=env, capture_output=True, text=True, timeout=10,
     )
 
 
@@ -42,17 +43,132 @@ def extract(data, vol, *, quotes=("",)):
     }), encoding="utf-8")
 
 
+def test_load_config_reads_dotenv_without_python_dotenv(project):
+    root = project.parents[1]
+    (root / "config/other.json").write_text('{"key":"other"}', encoding="utf-8")
+    (root / ".env").write_text(
+        "export PODCAST=other # select a podcast\n"
+        "DOUBLE=\"keep # this\" # discard this\n"
+        "SINGLE='keep # this' # discard this\n"
+        "BARE=keep#this # discard this\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", "import json, os, _common as C; "
+         "print(json.dumps([C.load_config()['key'], C.load_config('stub')['key'], "
+         "os.environ['DOUBLE'], os.environ['SINGLE'], os.environ['BARE']]))"],
+        cwd=root, env={"PYTHONPATH": "pipeline"}, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["other", "stub", "keep # this", "keep # this", "keep#this"]
+
+
+@pytest.mark.parametrize("dotenv", ["PODCAST=other\n", "export PODCAST=other # select other\n"],
+                         ids=["plain", "export-comment"])
+def test_pipeline_uses_dotenv_podcast_unless_overridden(project, dotenv):
+    root = project.parents[1]
+    (root / ".env").write_text(dotenv, encoding="utf-8")
+    for key in ("feihua", "other"):
+        data = project.with_name(key)
+        shutil.copytree(project, data)
+        (root / f"config/{key}.json").write_text(json.dumps({
+            "key": key, "total_episodes": 1, "name_normalization": {key: ["误写"]},
+            "city_coords": {key: {"lat": 1, "lng": 2}},
+        }), encoding="utf-8")
+        (data / "transcripts/001_demo.txt").write_text("误写", encoding="utf-8")
+        (data / "extracted/001.json").write_text(json.dumps({
+            "episode": {"vol": 1}, "product": [{"name": key, "quote": key}],
+        }), encoding="utf-8")
+
+    for env_key, selected in [(None, "other"), ("feihua", "feihua")]:
+        data = project.with_name(selected)
+        for step, args in [("4_normalize_names", ["--apply"]), ("6_aggregate", []),
+                           ("7_geocode", ["--limit", "0"]), ("8_proofread", ["--build-inputs"])]:
+            result = run(data, step, *args, PODCAST=env_key)
+            assert result.returncode == 0, (step, result.stderr)
+        assert (data / "transcripts/001_demo.txt").read_text(encoding="utf-8") == selected
+        aggregate = json.loads((data / "recommendations_all.json").read_bytes())
+        assert aggregate["podcast"]["key"] == selected
+        assert aggregate["items"][0]["quote_unverified"] is False
+        geo = json.loads((data / "geo.json").read_bytes())
+        assert geo[selected]["status"] == "override"
+        proofread = json.loads((data / "proofread/001.json").read_bytes())
+        assert proofread["items"] == [
+            {"id": "1-product-0", "category": "product", "name": selected, "quote": selected},
+        ]
+
+
 @pytest.fixture
 def published(project):
     data = project
-    for vol in (1, 2):
-        extract(data, vol)
+    (data / "transcripts/001_demo.txt").write_text("有效转录稿\n", encoding="utf-8")
+    extract(data, 1, quotes=("有效转录稿",))
+    extract(data, 2)
     result = run(data, "6_aggregate")
     assert result.returncode == 0, result.stderr
     out_json, out_md = (data / f"recommendations_all.{ext}" for ext in ("json", "md"))
     assert [ep["vol"] for ep in json.loads(out_json.read_bytes())["episodes"]] == [1, 2]
     assert b"VOL.001" in out_md.read_bytes()
     return out_json, out_md
+
+
+@pytest.mark.parametrize("contents", ["missing", "empty", "archive-only", "directory-only"])
+@pytest.mark.parametrize("args", [(), ("--allow-shrink",), ("--list-bad",)],
+                         ids=["publish", "allow-shrink", "list-bad"])
+def test_aggregate_requires_active_transcripts_and_preserves_publication(project, published, contents, args):
+    before = [p.read_bytes() for p in published]
+    transcripts = project / "transcripts"
+    active = transcripts / "001_demo.txt"
+    if contents == "archive-only":
+        archive = transcripts / "archive"
+        archive.mkdir()
+        active.rename(archive / active.name)
+    else:
+        active.unlink()
+        if contents == "missing":
+            transcripts.rmdir()
+        elif contents == "directory-only":
+            (transcripts / "002_not_a_file.txt").mkdir()
+    extract(project, 3)  # 若错误地继续发布，JSON 和 Markdown 都会变化。
+
+    result = run(project, "6_aggregate", *args)
+
+    assert result.returncode != 0, result.stdout
+    assert result.stderr == f"[fatal] missing_or_empty_transcripts_dir: {transcripts}\n"
+    assert [p.read_bytes() for p in published] == before
+
+
+def test_aggregate_publishes_frontend_json_contract(project):
+    (project / "transcripts/001_demo.txt").write_text("逐字推荐\n", encoding="utf-8")
+    extract(project, 1, quotes=("逐字推荐",))
+    (project / "extracted/002.json").write_text(json.dumps({"episode": {"title": "无推荐的单集"}}),
+                                               encoding="utf-8")
+
+    result = run(project, "6_aggregate")
+
+    assert result.returncode == 0, result.stderr
+    data = json.loads((project / "recommendations_all.json").read_bytes())
+    assert {"podcast", "stats", "episodes", "items"} <= data.keys()
+    assert data["podcast"]["key"] == "stub"
+    assert data["episodes"] == [
+        {"vol": 1, "title": "第 1 集", "pub_date": "", "description": "", "ep_url": ""},
+        {"vol": 2, "title": "无推荐的单集", "pub_date": "", "description": "", "ep_url": ""},
+    ]
+    stats = data["stats"]
+    assert stats["episodes_with_data"] == len(data["episodes"]) == 2
+    assert stats["counts"] == {"place": 0, "product": 1, "media": 0}
+    assert type(stats["total_items"]) is int
+    assert stats["total_items"] == len(data["items"]) == 1
+    row, = data["items"]
+    expected = {
+        "id": "1-product-0", "vol": 1, "ep_title": "第 1 集", "ep_url": "", "pub_date": "",
+        "category": "product", "recommender": "", "verdict": "", "name": "推荐 1",
+        "city_key": None, "display_city": None,
+        "item": {"name": "推荐 1", "quote": "逐字推荐", "category": "未分类"},
+    }
+    assert type(row["vol"]) is int
+    assert row["quote_unverified"] is False
+    assert {key: row[key] for key in expected} == expected
 
 
 def test_aggregate_rejects_lost_episode_at_same_count(project, published):
@@ -110,6 +226,7 @@ def test_aggregate_rejects_truncated_transcript_and_reports_affected_episodes(pr
 @pytest.mark.parametrize("remaining, other", [(0, 935), (1, 934), (0, 939)],
                          ids=["939-to-935", "total-only", "episode-only"])
 def test_aggregate_rejects_item_shrink_at_same_episode_set(project, remaining, other):
+    (project / "transcripts/001_demo.txt").write_text("有效转录稿\n", encoding="utf-8")
     extract(project, 1, quotes=("",) * 4)
     extract(project, 2, quotes=("",) * 935)
     published = [project / f"recommendations_all.{ext}" for ext in ("json", "md")]
