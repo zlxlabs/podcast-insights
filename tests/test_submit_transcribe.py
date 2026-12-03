@@ -701,8 +701,6 @@ def test_fetch_filters_rebuilt_txt_history(project, api, view_json, view_txt, ca
     current = dict(ep, status="success", view_url=f"{base}/view/current")
     old = dict(a, status="success", view_url=f"{base}/view/old")
     state = {row["eid"]: row for row in [*numbered, current]}
-    if case == "missing-state-match":
-        state["a"] = dict(a, status="failed")
     state_path = write_episodes(project, *([a, b] if same_title or numbered else [a, a]))
     state_path.write_text(json.dumps(state), encoding="utf-8")
     view_json.write_text(json.dumps([old]), encoding="utf-8")
@@ -719,6 +717,8 @@ def test_fetch_filters_rebuilt_txt_history(project, api, view_json, view_txt, ca
     episodes_path = view_json.with_name("episodes.json")
     if case.startswith("missing-"):
         episodes_path.unlink()
+        if case == "missing-state-match":
+            state_path.write_text(json.dumps({**state, "a": dict(a, status="failed")}), encoding="utf-8")
     elif case.startswith("bad-"):
         episodes_path.write_bytes(b"[" if case == "bad-json" else b"[{}]")
         failed = subprocess.run(**fetch_cli(project, base))
@@ -794,7 +794,7 @@ def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(projec
     assert set(transcript.parent.iterdir()) == {transcript, meta}
 
 
-@pytest.mark.parametrize(("title", "filename"), [("节目｜VOL.236", "236_节目.txt"), ("节目", "001_节目.txt")],
+@pytest.mark.parametrize(("title", "filename"), [("节目｜VOL.236", "236_节目.txt"), ("节目", "002_节目.txt")],
                          ids=["vol-title", "unnumbered-title"])
 @pytest.mark.parametrize("legacy_unlisted", [False, True], ids=["first-migration", "legacy-unlisted"])
 def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(
@@ -806,7 +806,8 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(
     old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
     state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
     transcripts = data / "transcripts"
-    transcript, meta = transcripts / filename, transcripts / ".transcript_meta.json"
+    transcript = transcripts / ("001_节目.txt" if filename.startswith("002_") else filename)
+    meta = transcripts / ".transcript_meta.json"
     fetch = fetch_cli(project, base)
     publish(project)
     old_projection = view_json.read_bytes()
@@ -817,7 +818,8 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(
     assert fetched_old.returncode == 0, fetched_old.stderr
     assert transcript.read_bytes() == old_body
     meta.unlink()  # 模拟仍有真实旧稿、但缺少来源侧车的旧版本工作目录。
-
+    if transcript.name != filename:
+        transcript = transcript.rename(transcripts / filename)  # 模拟旧稿占用新清单的目标序号。
     if legacy_unlisted:
         # 模拟还没有步骤 2 检查点的旧目录；保留成功检查点时空清单会被判过期。
         state_path.unlink()
