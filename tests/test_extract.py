@@ -160,12 +160,14 @@ def test_reextract_preserves_proofread_through_aggregate(extract, scripts, tmp_p
     before, after, quote = ("今半（銀座店）", "人形町今半", "今半的小海鲜好吃。") if variant else (
         "微煌", "威皇", "微煌的小海鲜好吃。"
     )
-    transcript.write_text(f"肥杰：喜鼎不错，{quote}\n", encoding="utf-8")
+    first_quote = quote if layout == "collision" else "喜顶不错。"
+    media_quote = "还推荐《都是她的错》。"
+    transcript.write_text(f"肥杰：喜顶不错。{quote}{media_quote}\n", encoding="utf-8")
 
     old = _result("旧抽取")
     first_name = "威皇" if layout == "collision" else "喜鼎"
-    old["place"] = [{"name": first_name}, {"name": before, "quote": quote}]
-    old["media"] = [{"title": "都是他的错"}]
+    old["place"] = [{"name": first_name, "quote": first_quote}, {"name": before, "quote": quote}]
+    old["media"] = [{"title": "都是他的错", "quote": media_quote}]
     if trigger == "transcript_changed":
         old["transcript_sha256"] = _sha(transcript)
     out.write_text(json.dumps(old), encoding="utf-8")
@@ -207,16 +209,16 @@ def test_reextract_preserves_proofread_through_aggregate(extract, scripts, tmp_p
         env["TOTAL"] = "2"
     if trigger == "transcript_changed":
         assert _run(command).stdout == "VALID\n"
-        transcript.write_text(f"肥杰：我推荐喜顶，{quote}路过另一家微煌。\n", encoding="utf-8")
+        transcript.write_text(f"肥杰：喜顶不错。{quote}路过另一家微煌。{media_quote}\n", encoding="utf-8")
 
     stage = _stage(transcript, command)
     assert out.read_bytes() == previous
     fresh = _result("新抽取")
     expected_places = [("喜顶", "喜鼎", True), ("另一家店", None, None)]
     if layout == "same":
-        fresh["place"] = [{"name": "喜鼎"}, {"name": "另一家店"}]
+        fresh["place"] = [{"name": "喜鼎", "quote": first_quote}, {"name": "另一家店"}]
     elif layout == "collision":
-        fresh["place"] = [{"name": "威皇"}]
+        fresh["place"] = [{"name": "威皇", "quote": quote}]
     else:
         fresh["place"] = old["place"][1:] + old["place"][:1]
         expected_places = [(after, before, True), ("喜顶", "喜鼎", True)]
@@ -227,7 +229,7 @@ def test_reextract_preserves_proofread_through_aggregate(extract, scripts, tmp_p
             expected_places.append(("微煌", None, None))
         elif layout in ("ambiguous", "variant_ambiguous"):
             fresh["place"].append(dict(fresh["place"][0]))
-    fresh["media"] = [{"title": "都是她的错"}]
+    fresh["media"] = [{"title": "都是她的错", "quote": media_quote}]
     draft = stage / "result.json"
     draft_bytes = json.dumps(fresh, ensure_ascii=False).encode("utf-8")
     draft.write_bytes(draft_bytes)
@@ -461,6 +463,29 @@ def test_reextract_rejects_unique_name_with_conflicting_quote(extract, scripts, 
     rejected = _run(command, stage)
     assert rejected.returncode != 0 and "OK" not in rejected.stdout
     assert "EXTRACT_PROOFREAD_CONFLICT vol=001 id=1-place-0" in rejected.stderr
+    assert out.read_bytes() == previous
+    assert draft.read_bytes() == draft_bytes
+
+
+@pytest.mark.parametrize("with_anchor", [True, False], ids=["draft_missing_quote", "both_missing_quote"])
+def test_reextract_rejects_name_only_without_quote(extract, scripts, with_anchor):
+    transcript, out, command = extract
+    quote = "微煌的小海鲜好吃。"
+    transcript.write_text(f"肥杰：{quote}\n", encoding="utf-8")
+    corrected = {"name": "威皇", "name_original": "微煌", "name_corrected": True}
+    if with_anchor:
+        corrected["quote"] = quote
+    previous = json.dumps({**_result("旧发布"), "place": [corrected]}, ensure_ascii=False).encode("utf-8")
+    out.write_bytes(previous)
+    stage = _stage(transcript, command)
+    draft = stage / "result.json"
+    fresh = {**_result("新抽取"), "place": [{"name": "微煌"}]}
+    draft_bytes = json.dumps(fresh, ensure_ascii=False).encode("utf-8")
+    draft.write_bytes(draft_bytes)
+
+    rejected = _run(command, stage)
+    assert rejected.returncode != 0 and "OK" not in rejected.stdout
+    assert "ValueError: EXTRACT_PROOFREAD_CONFLICT vol=001 id=1-place-0\n" in rejected.stderr
     assert out.read_bytes() == previous
     assert draft.read_bytes() == draft_bytes
 

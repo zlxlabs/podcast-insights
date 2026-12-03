@@ -103,13 +103,12 @@ def reapply_proofread(result, out, previous):
                         quoted.append(i)
             if len(quoted) == 1 and named and quoted[0] not in named:
                 raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
-            if not quoted and len(named) == 1 and anchor and result[cat][named[0]].get("quote"):
-                raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
-            matches = quoted or named
-            if not matches:
+            if not quoted:
+                if named:
+                    raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid}")
                 continue
-            target = (cat, matches[0])
-            if len(matches) > 1 or target in replays:
+            target = (cat, quoted[0])
+            if len(quoted) > 1 or target in replays:
                 raise ValueError(f"EXTRACT_PROOFREAD_CONFLICT vol={out.stem} id={cid} reason=ambiguous")
             replays[target] = (old, new, anchor)
 
