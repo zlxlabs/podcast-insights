@@ -27,31 +27,12 @@ from urllib.parse import urlsplit
 
 import _common as C
 
-C.load_dotenv()
-CFG = C.load_config()
-KEY = CFG["key"]
-DD = C.ensure_dirs(KEY)
-EPISODES = DD / "episodes" / "episodes.json"
-VIEW_JSON = DD / "episodes" / "view_urls.json"
-VIEW_TXT = DD / "episodes" / "view_urls.txt"
-STATE = DD / "state" / "submit_state.json"
-
-API_BASE_SETTING = os.environ.get("TRANSCRIBE_API_BASE")
-API_BASE = (API_BASE_SETTING or "").rstrip("/")
-TOKEN = os.environ.get("TRANSCRIBE_TOKEN", "")
-VIEW_BASE = (os.environ.get("VIEW_API_BASE") or API_BASE).rstrip("/")
-CONCURRENCY = int(os.environ.get("CONCURRENCY", "2"))
-POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "15"))
-POLL_TIMEOUT = float(os.environ.get("POLL_TIMEOUT", "1800"))
-MAX_RETRY = int(os.environ.get("MAX_RETRY", "2"))
-LIMIT = int(os.environ.get("LIMIT", "0"))
 MAX_BACKPRESSURE = 3
 
 TERMINAL_OK = {"success", "completed", "done"}
 TERMINAL_BAD = {"failed", "error"}
 TASK_ID_NOT_FOUND = object()  # 区分 HTTP 错误码和正常响应中的 status 字符串。
 GLOBAL_HTTP_ERRORS = {401, 403, 404, 405}
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
 SINGLE_LINE_TITLE = str.maketrans("\r\n\t\u2028\u2029", "     ")
 # RFC 3986 单个路径段中的 ASCII 字符，不允许百分号转义。
 PATH_IDENTIFIER = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+")
@@ -155,13 +136,13 @@ def read_strict_json(path, kind):
         raise SystemExit(f"{error}: {e}") from e
 
 
-def load_state():
+def load_state(path):
     try:
-        state = read_strict_json(STATE, "state")
+        state = read_strict_json(path, "state")
     except FileNotFoundError:
         return None
     if not isinstance(state, dict):
-        raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: expected an object")
+        raise SystemExit(f"[fatal] corrupt_transcribe_state: {path}: expected an object")
     for eid, record in state.items():
         status = record.get("status") if isinstance(record, dict) else None
         valid = status in ("success", "inflight", "failed", "submitting") and all(
@@ -174,9 +155,9 @@ def load_state():
                                   for key in ("task_id", "view_token")) and (
                 type(record.get("attempts")) is int and record["attempts"] > 0)
         if not valid:
-            raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: invalid record eid={eid!r}")
+            raise SystemExit(f"[fatal] corrupt_transcribe_state: {path}: invalid record eid={eid!r}")
         if status == "inflight":
-            error = f"[fatal] invalid_transcribe_response: {STATE}: eid={eid!r}"
+            error = f"[fatal] invalid_transcribe_response: {path}: eid={eid!r}"
             for field in ("task_id", "view_token"):
                 validate_identifier(record[field], field, error)
     return state
@@ -353,7 +334,7 @@ def main():
             or "%" in urlsplit(API_BASE_SETTING).netloc):
         raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host and port, "
                          "without encoded authority, query, fragment, angle brackets or whitespace")
-    loaded_state = load_state()
+    loaded_state = load_state(STATE)
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
@@ -398,21 +379,17 @@ def main():
         nonlocal backpressure
         eid = ep["eid"]
         previous = state.get(eid)
-        before_submit = STATE.read_bytes() if STATE.exists() else None
+        had_checkpoint = STATE.exists()
         record = {"status": "submitting", "attempts": attempts, "title": ep.get("title", ""),
                   "pubDate": ep.get("pubDate", ""), "eid": eid}
         state[eid] = record
         save_state(state)
         try:
             outcome, task = submit(ep)
-        except UnsafeTranscribeIdentifier as e:
-            # 保留 POST 发出前的崩溃保护，但收到不安全标识后恢复原检查点字节。
-            if before_submit is None:
-                STATE.unlink()
-            else:
-                C.atomic_write_text(STATE, before_submit.decode("utf-8"))
+        except UnsafeTranscribeIdentifier:
+            # 远端已受理；只恢复启动时的清单，保留提交意图防止重启重复提交。
             restore_startup_views()
-            raise SystemExit(f"{e}; verify remote acceptance before resubmitting") from e
+            raise
         if outcome == "accepted":
             tid, vt = task
             record.update(status="inflight", task_id=tid, view_token=vt)
@@ -428,7 +405,7 @@ def main():
                 del state[eid]
             else:
                 state[eid] = previous
-            if before_submit is not None:
+            if had_checkpoint:
                 save_state(state)
             else:
                 STATE.unlink()
@@ -519,6 +496,28 @@ def main():
           f"timed_out_eids={sorted(timed_out)} -> {VIEW_JSON}")
     return int(bool(failed or timed_out) or backpressure >= MAX_BACKPRESSURE)
 
+
+# 按脚本文件执行时才初始化；步骤 3 导入 load_state 不触发步骤 2 的配置和目录写入。
+if __name__ == "__main__" or __spec__ is None:
+    C.load_dotenv()
+    CFG = C.load_config()
+    KEY = CFG["key"]
+    DD = C.ensure_dirs(KEY)
+    EPISODES = DD / "episodes" / "episodes.json"
+    VIEW_JSON = DD / "episodes" / "view_urls.json"
+    VIEW_TXT = DD / "episodes" / "view_urls.txt"
+    STATE = DD / "state" / "submit_state.json"
+
+    API_BASE_SETTING = os.environ.get("TRANSCRIBE_API_BASE")
+    API_BASE = (API_BASE_SETTING or "").rstrip("/")
+    TOKEN = os.environ.get("TRANSCRIBE_TOKEN", "")
+    AUTH = {"Authorization": f"Bearer {TOKEN}"}
+    VIEW_BASE = (os.environ.get("VIEW_API_BASE") or API_BASE).rstrip("/")
+    CONCURRENCY = int(os.environ.get("CONCURRENCY", "2"))
+    POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "15"))
+    POLL_TIMEOUT = float(os.environ.get("POLL_TIMEOUT", "1800"))
+    MAX_RETRY = int(os.environ.get("MAX_RETRY", "2"))
+    LIMIT = int(os.environ.get("LIMIT", "0"))
 
 if __name__ == "__main__":
     raise SystemExit(main())

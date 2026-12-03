@@ -695,27 +695,43 @@ def test_fetch_uses_current_success_without_overwriting_from_same_episode_histor
         }
         expected_paths.append("/view/view-current?raw=calibrated")
     else:
-        error = ("stale_views_missing_success_url: eid='a'" if consumer_checkpoint == "unlisted-url"
-                 else "vol_num conflict: 236")
+        error = {
+            "missing": "vol_num conflict: 236",
+            "no-url": f"[fatal] invalid_submit_state: {state_path}",
+            "unlisted-url": "stale_views_missing_success_url: eid='a'",
+        }[consumer_checkpoint]
         assert fetched.returncode == 1 and error in fetched.stderr
         assert list(transcripts.iterdir()) == []
     assert [(method, path) for method, path, *_ in requests] == [("GET", path) for path in expected_paths]
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
 
 
-def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(project, api):
+@pytest.mark.parametrize("legacy", [False, True], ids=["explicit-eid", "legacy-view-eid"])
+def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(project, api, legacy):
     _, data = project
     base, replies, requests, _ = api
     ep = dict(episode("a"), title="节目｜VOL.236")
-    state_path = write_episodes(project, ep)
+    state_path = write_episodes(project, *([] if legacy else [ep]))
     old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
-    state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
     view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    old_line = f"{old['view_url']}\t{old['title']}\n".encode()
+    if legacy:
+        # 真实发布者无法从旧 TXT 恢复集 ID 时，会发布合成 ID。
+        view_txt.write_bytes(old_line)
+        old_row = {key: old[key] for key in ("title", "status", "view_url")}
+        old_row["eid"] = f"legacy-view:{old['view_url']}"
+    else:
+        state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
+        old_row = old
     produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
     assert produced.returncode == 0, produced.stderr
     old_projection = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(old_projection[0]) == [old]
-    assert old_projection[1] == f"{old['view_url']}\t{old['title']}\n".encode()
+    assert json.loads(old_projection[0]) == [old_row]
+    assert old_projection[1] == old_line
+    if legacy:
+        write_episodes(project, ep)
+        # 同一 URL 已列入旧清单时，真实 ID 与合成 ID 不同也不算过期。
+        state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
 
     old_body = "现有校对稿\n".encode()
     replies.append((200, old_body))
@@ -734,7 +750,7 @@ def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(projec
     checkpoint = state_path.read_bytes()
     current = dict(task, status="success", view_url=f"{base}/view/view-current")
     assert json.loads(checkpoint) == {"a": current}
-    assert json.loads(view_json.read_bytes()) == [old, current]
+    assert json.loads(view_json.read_bytes()) == [old_row, current]
     # 模拟步骤 2 在新检查点落盘后、旧清单被替换前退出。
     view_json.write_bytes(old_projection[0])
     view_txt.write_bytes(old_projection[1])
@@ -813,10 +829,24 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(proje
     ]
 
 
-@pytest.mark.parametrize("damaged", [b"[]", b'{"a":"bad"}', b'{"a":{"status":7}}',
-                                     b'{"a":{"status":"success","view_url":null}}', b"{", b"\xff"],
-                         ids=["top-level-array", "record-string", "status-number", "url-null",
-                              "invalid-json", "invalid-utf8"])
+@pytest.mark.parametrize("damaged", [
+    pytest.param(b"[]", id="top-level-array"),
+    pytest.param(b'{"a":"bad"}', id="record-string"),
+    pytest.param(b'{"a":{"status":7}}', id="status-number"),
+    pytest.param(b'{"a":{"status":"success","view_url":null}}', id="url-null"),
+    pytest.param(b'{"a":{"status":"failed"},"a":{"status":"failed"}}', id="duplicate-eid"),
+    pytest.param(b'{"a":{"status":"failed","status":"failed"}}', id="duplicate-status"),
+    pytest.param(b'{"a":{}}', id="status-missing"),
+    pytest.param(b'{"a":{"status":"typo"}}', id="status-unknown"),
+    pytest.param(b'{"a":{"status":"success"}}', id="success-url-missing"),
+    pytest.param(b'{"a":{"status":"success","view_url":"  "}}', id="success-url-blank"),
+    pytest.param(b'{"a":{"status":"inflight","task_id":"task","view_token":"view","attempts":0}}',
+                 id="inflight-attempts-invalid"),
+    pytest.param(b'{"a":{"status":"inflight","task_id":"bad id","view_token":"view","attempts":1}}',
+                 id="inflight-identifier-invalid"),
+    pytest.param(b"{", id="invalid-json"),
+    pytest.param(b"\xff", id="invalid-utf8"),
+])
 def test_fetch_rejects_invalid_submit_state_before_touching_outputs(project, api, damaged):
     _, data = project
     base, replies, requests, _ = api
@@ -1193,7 +1223,7 @@ def test_malformed_success_response_preserves_checkpoint_and_outputs(project, ap
 ], ids=["space", "blank", "lf", "cr", "tab", "unicode-space", "del", "nul",
         "slash", "query", "fragment", "percent", "backslash", "dot-segment"])
 @pytest.mark.parametrize("source", ["post", "get", "checkpoint"])
-def test_unsafe_identifiers_do_not_change_original_checkpoint_or_views(project, api, source, field, value):
+def test_unsafe_identifiers_preserve_views_and_keep_post_intent(project, api, source, field, value):
     _, data = project
     base, replies, requests, _ = api
     previous = dict(task_record("previous", "old"), status="success", view_url=f"{base}/view/view-old")
@@ -1232,29 +1262,50 @@ def test_unsafe_identifiers_do_not_change_original_checkpoint_or_views(project, 
     assert result.returncode == 1 and "invalid_transcribe_response:" in result.stderr
     assert f"data.{field}" in result.stderr and "Traceback" not in result.stderr
     assert [(method, path) for method, path, *_ in requests] == expected
+    assert view_json.read_bytes() == original_view and not view_txt.exists()
     if source == "post":
         assert_posts(requests, "a")
-        assert json.loads(requests[0][-1]) == {**state, "a": intent_record("a")}
-    elif source == "get":
-        assert requests[0][-1] == original_state
-    assert state_path.read_bytes() == original_state
-    assert view_json.read_bytes() == original_view and not view_txt.exists()
+        checkpoint = requests[0][-1]
+        assert json.loads(checkpoint) == {**state, "a": intent_record("a")}
+        assert state_path.read_bytes() == checkpoint
+
+        restarted = subprocess.run(**cli(project, base, POLL_TIMEOUT="0"), capture_output=True, timeout=4)
+
+        assert restarted.returncode == 1 and "submitting_state_requires_confirm: eids=['a']" in restarted.stderr
+        assert "--retry-unknown" in restarted.stderr
+        assert [(method, path) for method, path, *_ in requests] == expected
+        assert state_path.read_bytes() == checkpoint
+    else:
+        if source == "get":
+            assert requests[0][-1] == original_state
+        assert state_path.read_bytes() == original_state
 
 
-def test_unsafe_post_identifier_does_not_create_checkpoint_or_views(project, api):
+@pytest.mark.parametrize("code", [200, 202])
+def test_unsafe_post_identifier_creates_only_intent_and_blocks_restart(project, api, code):
     _, data = project
     base, replies, requests, _ = api
     state_path = write_episodes(project, episode("a"))
-    replies.append(accepted("bad id"))
+    _, payload = accepted("bad id")
+    replies.extend([(code, dict(payload, code=code)), accepted("unexpected"), status("done")])
 
     result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
 
     assert result.returncode == 1 and "invalid_transcribe_response: POST /api/transcribe:" in result.stderr
     assert "data.task_id" in result.stderr and "Traceback" not in result.stderr
     assert_posts(requests, "a")
-    assert len(requests) == 1 and json.loads(requests[0][-1]) == {"a": intent_record("a")}
-    assert not state_path.exists()
+    assert len(requests) == 1
+    checkpoint = requests[0][-1]
+    assert json.loads(checkpoint) == {"a": intent_record("a")}
+    assert state_path.read_bytes() == checkpoint
     assert not any((data / "episodes").glob("view_urls.*"))
+
+    restarted = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert restarted.returncode == 1 and "submitting_state_requires_confirm: eids=['a']" in restarted.stderr
+    assert "--retry-unknown" in restarted.stderr
+    assert len(requests) == 1
+    assert state_path.read_bytes() == checkpoint
 
 
 def test_task_id_not_found_marks_only_that_task_failed_and_continues(project, api):

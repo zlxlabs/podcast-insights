@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from importlib import import_module
 from pathlib import Path
 
 import _common as C
@@ -30,7 +31,7 @@ import _common as C
 C.load_dotenv()
 CFG = C.load_config()
 KEY = CFG["key"]
-DD = C.ensure_dirs(KEY)
+DD = C.data_dir(KEY)
 VIEW_JSON = DD / "episodes" / "view_urls.json"
 STATE = DD / "state" / "submit_state.json"
 OUT_DIR = DD / "transcripts"
@@ -110,32 +111,29 @@ def main():
     parser = argparse.ArgumentParser(description="拉取校对后的转录稿")
     parser.add_argument("--force", action="store_true", help="刷新已有有效稿")
     args = parser.parse_args()
-    state_error = f"[fatal] invalid_submit_state: {STATE}"
-    try:
-        state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        raise SystemExit(state_error) from e
-    if not isinstance(state, dict) or any(
-            not isinstance(record, dict) or any(
-                not isinstance(record[key], str) for key in ("status", "view_url") if key in record)
-            for record in state.values()):
-        raise SystemExit(state_error)
+    state = {}
+    if STATE.exists():
+        load_state = import_module("2_submit_transcribe").load_state
+        try:
+            state = load_state(STATE) or {}
+        except SystemExit as e:
+            raise SystemExit(f"[fatal] invalid_submit_state: {STATE}") from e
 
     rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
     # 先保留历史来源歧义，再按成功检查点筛选；否则旧正文可能被误标为当前链接。
     urls_by_eid = defaultdict(set)
+    listed_urls = set()
     for row in rows:
         eid, url = row.get("eid"), row.get("view_url")
-        if eid:
-            urls = urls_by_eid[eid]
-            if isinstance(url, str) and url.strip():
-                urls.add(url)
+        if isinstance(url, str) and url.strip():
+            listed_urls.add(url)
+            if eid:
+                urls_by_eid[eid].add(url)
     current_views = {}
-    for eid, urls in urls_by_eid.items():
-        record = state.get(eid, {})
-        url = record.get("view_url", "")
-        if record.get("status") == "success" and url.strip():
-            if url not in urls:
+    for eid, record in state.items():
+        if record["status"] == "success":
+            url = record["view_url"]
+            if url not in listed_urls:
                 raise SystemExit(f"[fatal] stale_views_missing_success_url: eid={eid!r} in {VIEW_JSON}")
             current_views[eid] = url
     ambiguous_eids = {eid for eid, urls in urls_by_eid.items() if len(urls) > 1}
@@ -155,6 +153,7 @@ def main():
         source["eid"] = source["eid"] or None
         by_vol[num] = (fpath, source)
 
+    C.ensure_dirs(KEY)
     if META_JSON.exists():
         metadata = json.loads(META_JSON.read_text(encoding="utf-8"))
         if not isinstance(metadata, dict):
