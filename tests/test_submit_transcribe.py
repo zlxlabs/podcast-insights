@@ -23,11 +23,15 @@ def episode(eid, day=1):
             "episode_url": f"https://www.xiaoyuzhoufm.com/episode/{eid}"}
 
 
-def task_record(eid, tid, attempts=1, day=1):
+def intent_record(eid, attempts=1, day=1):
     ep = episode(eid, day)
     del ep["episode_url"]
-    return {**ep, "status": "inflight", "task_id": tid, "view_token": f"view-{tid}",
-            "attempts": attempts}
+    return {**ep, "status": "submitting", "attempts": attempts}
+
+
+def task_record(eid, tid, attempts=1, day=1):
+    return dict(intent_record(eid, attempts, day), status="inflight", task_id=tid,
+                view_token=f"view-{tid}")
 
 
 def accepted(tid):
@@ -53,12 +57,12 @@ def project(tmp_path):
     return tmp_path, data
 
 
-def cli(project, base=None, **settings):
+def cli(project, base=None, *args, **settings):
     root, _ = project
     env = {"PODCAST": "stub", "POLL_INTERVAL": "0.01", "CONCURRENCY": "1"}
     if base is not None:
         env.update(TRANSCRIBE_API_BASE=base, TRANSCRIBE_TOKEN="test-token")
-    return {"args": [sys.executable, str(root / "pipeline" / SCRIPT)], "cwd": root,
+    return {"args": [sys.executable, str(root / "pipeline" / SCRIPT), *args], "cwd": root,
             "env": {**env, **settings}, "text": True}
 
 
@@ -79,6 +83,8 @@ def api(project):
                 self.send_error(500, "unexpected request")
                 return
             reply = replies.popleft()
+            if callable(reply):
+                reply = reply()
             if reply is not None:
                 code, payload = reply
                 self.send_response(code)
@@ -161,8 +167,28 @@ def test_views_are_published_by_atomic_replacement(project, monkeypatch):
     assert published == {"view_urls.json": b"[]", "view_urls.txt": b""}
 
 
-@pytest.mark.parametrize("damaged", [b'{"old":', b'{"\xff":{}}', b'{"old":{"status":"inflight"}}'],
-                         ids=["truncated", "invalid-utf8", "invalid-inflight"])
+def test_missing_state_keeps_existing_views(project):
+    _, data = project
+    state_path = write_episodes(project)
+    views = {data / "episodes" / "view_urls.json": b'[{"view_url":"https://old/view"}]\n',
+             data / "episodes" / "view_urls.txt": b"https://old/view\told\n"}
+    for path, content in views.items():
+        path.write_bytes(content)
+
+    result = subprocess.run(**cli(project), capture_output=True, timeout=4)
+
+    assert result.returncode == 0, result.stderr
+    assert not state_path.exists()
+    assert {path: path.read_bytes() for path in views} == views
+
+
+@pytest.mark.parametrize("damaged", [
+    b'{"old":', b'{"\xff":{}}', b'{"old":{"status":"inflight"}}',
+    b'{"old":{"status":"success"}}', b'{"old":{"status":"success","view_url":""}}',
+    b'{"old":{"status":"success","view_url":"   "}}',
+    b'{"old":{"status":"success","view_url":123}}',
+], ids=["truncated", "invalid-utf8", "invalid-inflight", "missing-url", "empty-url",
+        "blank-url", "non-string-url"])
 def test_corrupt_state_preserves_authority_and_views(project, api, damaged):
     _, data = project
     base, _, requests, _ = api
@@ -210,6 +236,92 @@ def test_acceptance_is_durable_before_poll_and_restart_does_not_post(project, ap
         "a": dict(task_record("a", "original"), status="success", view_url=f"{base}/view/view-original")}
 
 
+def test_crash_before_receipt_leaves_durable_intent_and_restart_never_posts(project, api):
+    state_path = write_episodes(project, episode("a"))
+    base, replies, requests, _ = api
+    received = threading.Event()
+    release = threading.Event()
+
+    def hold_receipt():
+        received.set()
+        release.wait(timeout=5)
+        return None
+
+    replies.append(hold_receipt)
+    with subprocess.Popen(**cli(project, base), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            assert received.wait(timeout=4), requests
+        finally:
+            child.kill()
+            release.set()
+            child.communicate(timeout=4)
+
+    assert_posts(requests, "a")
+    before_receipt = requests[0][-1]
+    assert before_receipt == state_path.read_bytes()
+    assert json.loads(before_receipt) == {"a": intent_record("a")}
+
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode != 0
+    assert "submitting_state_requires_confirm: eids=['a']" in result.stderr
+    assert "--retry-unknown" in result.stderr
+    assert len(requests) == 1
+    assert state_path.read_bytes() == before_receipt
+
+
+def test_explicit_retry_unknown_submits_after_manual_confirmation(project, api):
+    state_path = write_episodes(project, episode("a"))
+    state_path.write_text(json.dumps({"a": intent_record("a")}), encoding="utf-8")
+    base, replies, requests, _ = api
+    replies.extend([accepted("confirmed"), status("done")])
+
+    result = subprocess.run(**cli(project, base, "--retry-unknown"), capture_output=True, timeout=4)
+
+    assert result.returncode == 0, result.stderr
+    assert_posts(requests, "a")
+    assert json.loads(requests[0][-1]) == {"a": intent_record("a")}
+    assert json.loads(state_path.read_bytes())["a"]["status"] == "success"
+
+
+def test_transport_without_receipt_does_not_retry_or_advance(project, api):
+    state_path = write_episodes(project, episode("a"), episode("b", 2))
+    base, replies, requests, _ = api
+    replies.append(None)
+
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode != 0
+    assert "submitting_state_requires_confirm: eids=['a']" in result.stderr
+    assert_posts(requests, "a")
+    assert json.loads(state_path.read_bytes()) == {"a": intent_record("a")}
+
+
+@pytest.mark.parametrize("code", [401, 403, 404, 405])
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_global_http_error_stops_without_marking_episode_failed(project, api, code, method):
+    state_path = write_episodes(project, episode("a"), episode("b", 2))
+    base, replies, requests, _ = api
+    expected_path = POST
+    if method == "GET":
+        expected_path = "/api/task/original"
+        original = json.dumps({"a": task_record("a", "original")}).encode()
+        state_path.write_bytes(original)
+    replies.append((code, {}))
+
+    result = subprocess.run(**cli(project, base, POLL_TIMEOUT="0"), capture_output=True, timeout=4)
+
+    assert result.returncode != 0
+    assert "transcribe_global_http_error" in result.stderr and f"http={code}" in result.stderr
+    assert [(verb, path) for verb, path, *_ in requests] == [(method, expected_path)]
+    if method == "GET":
+        assert requests[0][-1] == state_path.read_bytes() == original
+    else:
+        assert_posts(requests, "a")
+        assert json.loads(requests[0][-1]) == {"a": intent_record("a")}
+        assert not state_path.exists()
+
+
 def test_rejected_first_episode_does_not_block_next(project, api):
     state_path = write_episodes(project, episode("a"), episode("b", 2))
     base, replies, requests, _ = api
@@ -224,8 +336,8 @@ def test_rejected_first_episode_does_not_block_next(project, api):
     assert result.returncode == 1 and "failed_eids=['a']" in result.stdout
 
 
-@pytest.mark.parametrize("backpressure", [(200, {"code": 503}), (503, {}), None],
-                         ids=["business-503", "http-503", "transport"])
+@pytest.mark.parametrize("backpressure", [(200, {"code": 503}), (503, {})],
+                         ids=["business-503", "http-503"])
 def test_backpressure_retries_same_episode_without_marking_failed(project, api, backpressure):
     state_path = write_episodes(project, episode("a"), episode("b", 2))
     base, replies, requests, _ = api
@@ -234,7 +346,7 @@ def test_backpressure_retries_same_episode_without_marking_failed(project, api, 
     result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
 
     assert_posts(requests, "a", "a", "b")
-    assert requests[0][-1] is None and requests[1][-1] is None
+    assert all(json.loads(snapshot) == {"a": intent_record("a")} for *_, snapshot in requests[:2])
     assert result.returncode == 0, result.stdout + result.stderr
     assert {eid: record["status"] for eid, record in json.loads(state_path.read_bytes()).items()} == {
         "a": "success", "b": "success"}
@@ -268,8 +380,9 @@ def test_retry_preserves_old_task_until_replacement_or_exhaustion(project, api, 
     assert_posts(requests, "a", "a", "a", "a")
     old_snapshot = requests[1][-1]
     assert json.loads(old_snapshot) == {"a": task_record("a", "old")}
-    assert [(method, path, snapshot) for method, path, _, _, snapshot in requests[1:7]] == [
-        (method, path, old_snapshot) for method, path in [("GET", "/api/task/old"), ("POST", POST)] * 3]
+    for attempt, old_poll, retry_post in zip((2, 3, 3), requests[1:7:2], requests[2:7:2], strict=True):
+        assert (old_poll[0], old_poll[1], old_poll[-1]) == ("GET", "/api/task/old", old_snapshot)
+        assert json.loads(retry_post[-1]) == {"a": intent_record("a", attempt)}
     if replacement:
         method, path, _, _, snapshot = requests[7]
         assert (method, path) == ("GET", "/api/task/new")

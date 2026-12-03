@@ -8,12 +8,13 @@
 - 直接提交小宇宙原始链接(episode_url)，由 VideoTranscriptAPI 自行下载，无需本地下音频。
 - 有界并发(默认2，匹配后端并发能力)，轮询到终态再补位 —— 不打爆后端（后端转录是低并发的，
   突发提交会触发 300s 接收超时雪崩，故必须控速）。
-- 断点续跑：state 记录每集状态，已 success 的跳过，inflight 恢复轮询。
+- 断点续跑：已 success 的跳过，inflight 恢复轮询，submitting 须核对是否已受理。
 - 敏感信息走环境变量：TRANSCRIBE_API_BASE、TRANSCRIBE_TOKEN（Bearer）。
 
 用法：  PODCAST=feihua python pipeline/2_submit_transcribe.py
 可调环境变量：CONCURRENCY/POLL_INTERVAL/POLL_TIMEOUT/MAX_RETRY/LIMIT
 """
+import argparse
 import json
 import os
 import time
@@ -44,6 +45,7 @@ MAX_BACKPRESSURE = 3
 
 TERMINAL_OK = {"success", "completed", "done"}
 TERMINAL_BAD = {"failed", "error"}
+GLOBAL_HTTP_ERRORS = {401, 403, 404, 405}
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
@@ -67,6 +69,11 @@ def api_status(task_id):
         with urllib.request.urlopen(req, timeout=20) as r:
             d = json.loads(r.read().decode())
             return d.get("data", d).get("status", "?")
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in GLOBAL_HTTP_ERRORS:
+            raise SystemExit(f"[fatal] transcribe_global_http_error: GET /api/task/ http={e.code}") from e
+        return "poll_err"
     except Exception:
         return "poll_err"
 
@@ -75,15 +82,18 @@ def load_state():
     try:
         state = json.loads(STATE.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
+        return None
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: {e}") from e
     if not isinstance(state, dict):
         raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: expected an object")
     for eid, record in state.items():
         status = record.get("status") if isinstance(record, dict) else None
-        valid = status in ("success", "inflight", "failed") and all(
+        valid = status in ("success", "inflight", "failed", "submitting") and all(
             isinstance(record.get(key, ""), str) for key in ("pubDate", "title"))
+        if status == "success":
+            url = record.get("view_url")
+            valid = valid and isinstance(url, str) and bool(url.strip())
         if status == "inflight":
             valid = valid and all(isinstance(record.get(key), str) and record[key]
                                   for key in ("task_id", "view_token")) and (
@@ -102,7 +112,11 @@ def submit(ep):
     code, payload = api_post("/api/transcribe", {
         "url": ep["episode_url"], "use_speaker_recognition": True})
     biz = payload.get("code") if isinstance(payload, dict) else None
-    if code in (0, 503) or biz == 503:
+    if code in GLOBAL_HTTP_ERRORS:
+        return "global_error", code
+    if code == 0:
+        require_submit_confirmation({ep["eid"]})
+    if code == 503 or biz == 503:
         return "backpressure", None
     if 400 <= code < 500 or (type(biz) is int and biz not in (200, 202)):
         print(f"    submit rejected: eid={ep['eid']} http={code} biz={biz}")
@@ -119,17 +133,36 @@ def write_outputs(state):
     ok = [v for v in state.values() if v.get("status") == "success"]
     ok.sort(key=lambda x: x.get("pubDate", ""))
     C.atomic_write_text(VIEW_JSON, json.dumps(ok, ensure_ascii=False, indent=2))
-    C.atomic_write_text(VIEW_TXT, "".join(f"{v.get('view_url','')}\t{v.get('title','')}\n" for v in ok))
+    C.atomic_write_text(VIEW_TXT, "".join(f"{v['view_url']}\t{v.get('title','')}\n" for v in ok))
+
+
+def require_submit_confirmation(eids):
+    if eids:
+        raise SystemExit(f"[fatal] submitting_state_requires_confirm: eids={sorted(eids)}; "
+                         "verify remote acceptance before using --retry-unknown")
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Submit podcast episodes for transcription")
+    parser.add_argument("--retry-unknown", action="store_true",
+                        help="after manual verification, retry episodes left in submitting")
+    retry_unknown = parser.parse_args().retry_unknown
     state = load_state()
-    write_outputs(state)
+    if state is None:
+        state = {}
+    else:
+        write_outputs(state)
+    unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
+    if not retry_unknown:
+        require_submit_confirmation(unknown)
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
     episodes = {ep["eid"]: ep for ep in eps}
     pending = [ep for ep in (eps[:LIMIT] if LIMIT else eps)
-               if state.get(ep["eid"], {}).get("status") not in ("success", "inflight")]
+               if state.get(ep["eid"], {}).get("status") not in ("success", "inflight")
+               and (retry_unknown or ep["eid"] not in unknown)]
+    if retry_unknown:
+        require_submit_confirmation(unknown - {ep["eid"] for ep in pending})
     restored_at = time.time()
     inflight = {eid: {"started": restored_at, "attempts": record["attempts"]}
                 for eid, record in state.items() if record["status"] == "inflight"}
@@ -142,21 +175,40 @@ def main():
 
     def start(ep, attempts):
         nonlocal backpressure
-        outcome, task = submit(ep)
         eid = ep["eid"]
-        if outcome == "backpressure":
-            backpressure += 1
-            print(f"[backpressure] eid={eid} consecutive={backpressure}/{MAX_BACKPRESSURE}")
-            return outcome
-        backpressure = 0
+        previous = state.get(eid)
+        had_state = STATE.exists()
+        record = {"status": "submitting", "attempts": attempts, "title": ep.get("title", ""),
+                  "pubDate": ep.get("pubDate", ""), "eid": eid}
+        state[eid] = record
+        save_state(state)
+        outcome, task = submit(ep)
         if outcome == "accepted":
             tid, vt = task
-            state[eid] = {"status": "inflight", "task_id": tid, "view_token": vt,
-                          "attempts": attempts, "title": ep.get("title", ""),
-                          "pubDate": ep.get("pubDate", ""), "eid": eid}
+            record.update(status="inflight", task_id=tid, view_token=vt)
             save_state(state)
             inflight[eid] = {"started": time.time(), "attempts": attempts}
             print(f"[start] eid={eid} task={tid[:12]} (inflight={len(inflight)})")
+        elif outcome == "rejected" and eid not in inflight:
+            record["status"] = "failed"
+            save_state(state)
+        else:
+            # 已收到明确拒绝：撤回本次意图，不丢失旧任务，也不把缺失状态变成空文件。
+            if previous is None:
+                del state[eid]
+            else:
+                state[eid] = previous
+            if had_state:
+                save_state(state)
+            else:
+                STATE.unlink()
+        if outcome == "global_error":
+            raise SystemExit(f"[fatal] transcribe_global_http_error: POST /api/transcribe http={task}")
+        if outcome == "backpressure":
+            backpressure += 1
+            print(f"[backpressure] eid={eid} consecutive={backpressure}/{MAX_BACKPRESSURE}")
+        else:
+            backpressure = 0
         return outcome
 
     while inflight or pi < len(pending):
@@ -192,15 +244,9 @@ def main():
             print(f"[{record['status']}] eid={eid} (inflight={len(inflight)})")
 
         while not paused and pi < len(pending) and len(inflight) < CONCURRENCY:
-            ep = pending[pi]
-            outcome = start(ep, 1)
+            outcome = start(pending[pi], 1)
             if outcome == "backpressure":
                 break
-            if outcome == "rejected":
-                eid = ep["eid"]
-                state[eid] = {"status": "failed", "attempts": 1, "eid": eid,
-                              "title": ep.get("title", ""), "pubDate": ep.get("pubDate", "")}
-                save_state(state)
             pi += 1
         if backpressure >= MAX_BACKPRESSURE:
             break
