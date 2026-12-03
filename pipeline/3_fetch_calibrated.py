@@ -38,11 +38,7 @@ API_BASE = (os.environ.get("VIEW_API_BASE")
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 VOL_RE = re.compile(r'VOL[._]?\s*0*(\d+)', re.IGNORECASE)
 LEADING_COMMENT = re.compile(r'[\s\ufeff]*<!--.*?-->', re.DOTALL)
-MARKUP_START = re.compile(
-    r'[\s\ufeff]*<(?:!doctype|\?xml|html|head|title|body|h[1-6]|div|p|pre|center|'
-    r'script|style|meta|link|hr|br|error|errorresponse)(?=[\s/>?]|$)',
-    re.IGNORECASE,
-)
+MARKUP_START = re.compile(r'[\s\ufeff]*<[a-zA-Z!?/][^>]*>')
 
 
 def vol_num(title, fallback):
@@ -103,12 +99,13 @@ def main():
         title = row.get("title", "")
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
         source = {key: row.get(key) for key in ("eid", "title", "view_url")}
-        if source["eid"] == "":
-            source["eid"] = None
+        source["eid"] = source["eid"] or None
         view_url = source["view_url"]
+        prior = metadata.get(fpath.name)
         same_source = (view_url and source["title"] is not None
                        and (source["eid"] is not None or source["title"])
-                       and metadata.get(fpath.name) == source)
+                       and isinstance(prior, dict)
+                       and (prior | {"eid": prior.get("eid") or None}) == source)
         # 无 VOL 的序号会漂移；编号相同不能证明是同一期。
         displaced = sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
         reuse = False

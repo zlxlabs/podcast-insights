@@ -14,8 +14,9 @@
 用法：
   PODCAST=feihua python pipeline/6_aggregate.py            # 校验 + 聚合
   PODCAST=feihua python pipeline/6_aggregate.py --list-bad # 只吐缺失/非法集号（逗号分隔，喂回 workflow 的 vols）
-  --allow-shrink 允许移除已发布集号（不跳过旧 JSON 校验）。
+  --allow-shrink 允许集数/推荐条数缩水或引文验证退化（不跳过旧 JSON 校验）。
 """
+from collections import Counter
 import glob
 import json
 import os
@@ -120,6 +121,7 @@ def main():
     tcache, rows = {}, []
     counts = {c: 0 for c in CATS}
     unverified = 0
+    transcript_unverified_episodes = set()
     place_unlocated = 0
     by_rec = {}
 
@@ -136,6 +138,8 @@ def main():
                 verified = quote_hit(item.get("quote", ""), text, ntext)
                 if not verified:
                     unverified += 1
+                    if text:
+                        transcript_unverified_episodes.add(vol)
                 rec = item.get("recommender", "")
                 key = rec if rec in KNOWN_REC else "其他"
                 by_rec[key] = by_rec.get(key, 0) + 1
@@ -150,6 +154,9 @@ def main():
                               if r["category"] == "place" and r["city_key"]})
 
     episodes = A.build_episodes(present, ep_meta)
+    transcript_unverified_episodes = sorted(transcript_unverified_episodes)
+    if transcript_unverified_episodes:
+        print(f"[warn] transcript_unverified_episodes={transcript_unverified_episodes}", file=sys.stderr)
 
     out_json = DD / "recommendations_all.json"
     if out_json.exists():
@@ -162,17 +169,29 @@ def main():
             for ep in previous["episodes"]
         ):
             raise SystemExit(f"[fatal] invalid_existing_aggregate_episodes: {out_json}")
-        old_vols = {ep["vol"] for ep in previous["episodes"]}
-        lost = sorted(old_vols - {ep["vol"] for ep in episodes})
-        if lost and "--allow-shrink" not in sys.argv:
-            raise SystemExit(f"[fatal] aggregate_shrink_rejected lost_vols={lost}; "
-                             "use --allow-shrink to publish anyway")
+        if "--allow-shrink" not in sys.argv:
+            lost = sorted({ep["vol"] for ep in previous["episodes"]} - present.keys())
+            old_rows = previous["items"]
+            old_counts = Counter(row["vol"] for row in old_rows)
+            new_counts = Counter(row["vol"] for row in rows)
+            emptied = sorted((old_counts.keys() & present.keys()) - new_counts.keys())
+            old_unverified = sum(row["quote_unverified"] for row in old_rows)
+            old_verified = len(old_rows) - old_unverified
+            verified = len(rows) - unverified
+            if (lost or emptied or len(rows) < len(old_rows)
+                    or unverified > old_unverified or verified < old_verified):
+                raise SystemExit(f"[fatal] aggregate_shrink_rejected lost_vols={lost} "
+                                 f"emptied_vols={emptied} total_items={len(old_rows)}->{len(rows)} "
+                                 f"quote_unverified={old_unverified}->{unverified} "
+                                 f"quote_verified={old_verified}->{verified}; "
+                                 "use --allow-shrink to publish anyway")
 
     json_text = json.dumps({
         "podcast": {"key": KEY, "name": CFG.get("name", "")},
         "stats": {"episodes_with_data": len(present), "missing": missing,
                   "invalid": invalid, "counts": counts, "total_items": len(rows),
                   "quote_unverified": unverified, "by_recommender": by_rec,
+                  "transcript_unverified_episodes": transcript_unverified_episodes,
                   "place_unlocated": place_unlocated,
                   "distinct_cities": len(distinct_cities)},
         "episodes": episodes,
