@@ -28,6 +28,8 @@ from pathlib import Path
 
 import _common as C
 
+SUBMIT = import_module("2_submit_transcribe")
+
 C.load_dotenv()
 CFG = C.load_config()
 KEY = CFG["key"]
@@ -107,15 +109,38 @@ def fetch_calibrated(token, filename):
     return text
 
 
+def episode_ids_by_title(rows, state):
+    path = VIEW_JSON.with_name("episodes.json")
+    if path.exists():
+        episodes = SUBMIT.read_strict_json(path, "episodes")
+        error = f"[fatal] corrupt_transcribe_episodes: {path}"
+        if not isinstance(episodes, list):
+            raise SystemExit(f"{error}: expected an array")
+        for index, row in enumerate(episodes):
+            if (not isinstance(row, dict) or not isinstance(row.get("eid"), str)
+                    or not row["eid"].strip() or not isinstance(row.get("title"), str)):
+                raise SystemExit(f"{error}: invalid record index={index}")
+        sources = [(row["eid"], row["title"]) for row in episodes]
+    else:
+        # 没有节目清单时，两个持久化来源里的真实集 ID 都可能形成同名歧义。
+        sources = [(row.get("eid"), row.get("title")) for row in rows]
+        sources.extend((eid, record.get("title")) for eid, record in state.items())
+
+    ids_by_title = defaultdict(set)
+    for eid, title in sources:
+        if eid and not eid.startswith("legacy-view:") and title:
+            ids_by_title[title.translate(SUBMIT.SINGLE_LINE_TITLE)].add(eid)
+    return ids_by_title
+
+
 def main():
     parser = argparse.ArgumentParser(description="拉取校对后的转录稿")
     parser.add_argument("--force", action="store_true", help="刷新已有有效稿")
     args = parser.parse_args()
     state = {}
     if STATE.exists():
-        load_state = import_module("2_submit_transcribe").load_state
         try:
-            state = load_state(STATE) or {}
+            state = SUBMIT.load_state(STATE) or {}
         except SystemExit as e:
             raise SystemExit(f"[fatal] invalid_submit_state: {STATE}") from e
 
@@ -139,33 +164,37 @@ def main():
         if url not in listed_urls:
             raise SystemExit(f"[fatal] stale_views_missing_success_url: eid={eid!r} in {VIEW_JSON}")
     ambiguous_eids = {eid for eid, urls in urls_by_eid.items() if len(urls) > 1}
+    ids_by_title = episode_ids_by_title(rows, state)
     current_sources = [
-        (row["eid"], row["view_url"], row.get("title"), vol_num(row.get("title"), None))
+        (row["eid"], row["view_url"], (row.get("title") or "").translate(SUBMIT.SINGLE_LINE_TITLE),
+         vol_num(row.get("title"), None))
         for row in rows if row.get("eid") in current_views
         and not row["eid"].startswith("legacy-view:") and row.get("view_url") == current_views[row["eid"]]
     ]
     active_rows = []
-    for row in rows:
+    for orig_idx, row in enumerate(rows, 1):
         eid, url = row.get("eid"), row.get("view_url")
         if eid in current_views and url != current_views[eid]:
             continue
         if (eid or "").startswith("legacy-view:"):
-            title = row.get("title")
+            title = (row.get("title") or "").translate(SUBMIT.SINGLE_LINE_TITLE)
             number = vol_num(title, None)  # 无 VOL 时不能用清单序号判断是否同一集。
             superseding_eids = {
                 current_eid for current_eid, current_url, current_title, current_num in current_sources
                 if url != current_url
-                and ((title and title == current_title) or (number is not None and number == current_num))
+                and ((number is not None and number == current_num)
+                     or (number is None and title == current_title
+                         and ids_by_title.get(title) == {current_eid}))
             }
             if superseding_eids:
                 ambiguous_eids.update(superseding_eids)
                 continue
-        active_rows.append(row)
+        active_rows.append((orig_idx, row))
 
     by_vol = {}
-    for i, row in enumerate(active_rows, 1):
+    for orig_idx, row in active_rows:
         title = row.get("title", "")
-        num = vol_num(title, i)
+        num = vol_num(title, orig_idx)
         # 文件名以编号开头，拒绝重复编号也就排除了清洗后同名。
         if num in by_vol:
             raise SystemExit(f"[fatal] vol_num conflict: {num:03d}: "

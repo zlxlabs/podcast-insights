@@ -77,6 +77,25 @@ def cli(project, base=None, *args, **settings):
             "env": {**env, **settings}, "text": True}
 
 
+def publish(project, base=None, *args, **settings):
+    result = subprocess.run(**cli(project, base, *args, **settings), capture_output=True, timeout=4)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def assert_projection(view_json, view_txt, rows):
+    projection = view_json.read_bytes(), view_txt.read_bytes()
+    assert json.loads(projection[0]) == rows
+    assert projection[1] == "".join(f"{row['view_url']}\t{row['title']}\n" for row in rows).encode()
+    return projection
+
+
+def observe_reply(view_json, view_txt, observed, reply):
+    def respond():
+        observed.append((view_json.read_bytes(), view_txt.read_bytes()))
+        return reply
+    return respond
+
+
 def fetch_cli(project, base, *args):
     root, _ = project
     return dict(args=[sys.executable, "pipeline/3_fetch_calibrated.py", *args], cwd=root,
@@ -173,16 +192,12 @@ def test_single_line_txt_titles_survive_restart_without_losing_json_title(projec
                     "https://fixture/view/separators\t甲 乙 丙 丁\n"
                     "https://fixture/view/empty\t\n").encode()
 
-    first = subprocess.run(**cli(project), capture_output=True, timeout=4)
-
-    assert first.returncode == 0, first.stderr
+    publish(project)
     produced_json = view_json.read_bytes()
     assert json.loads(produced_json) == rows
     assert view_txt.read_bytes() == expected_txt
 
-    restarted = subprocess.run(**cli(project), capture_output=True, timeout=4)
-
-    assert restarted.returncode == 0, restarted.stderr
+    publish(project)
     assert view_json.read_bytes() == produced_json
     assert view_txt.read_bytes() == expected_txt
     assert state_path.read_bytes() == original_state
@@ -204,9 +219,7 @@ def test_upgrades_crlf_title_from_baseline_publisher(project, api, view_json, vi
     if has_json:
         view_json.write_bytes(legacy_json)
 
-    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-
-    assert result.returncode == 0, result.stderr
+    publish(project, base)
     assert requests == [] and not state_path.exists()
     expected = json.loads(legacy_json) if has_json else [
         dict(eid="a", status="success", view_url="https://fixture/view/old", title=title)]
@@ -221,8 +234,7 @@ def test_txt_only_recovers_single_line_title_published_by_step_two(project, api,
     state_path = write_episodes(project, ep)
     record = dict(ep, status="success", view_url="https://fixture/view/a")
     state_path.write_text(json.dumps({ep["eid"]: record}), encoding="utf-8")
-    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
+    publish(project)
     assert json.loads(view_json.read_bytes()) == [record]
     published_txt = "https://fixture/view/a\t甲 乙｜VOL.236\n".encode()
     assert view_txt.read_bytes() == published_txt
@@ -234,9 +246,7 @@ def test_txt_only_recovers_single_line_title_published_by_step_two(project, api,
         expected.update(eid=f"legacy-view:{record['view_url']}", title="甲 乙｜VOL.236")
         replies.extend([accepted("exact"), status("done"), accepted("a"), status("done")])
 
-    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-
-    assert result.returncode == 0, result.stderr
+    publish(project, base)
     rows = json.loads(view_json.read_bytes())
     assert rows[0] == expected
     if collision:
@@ -285,9 +295,7 @@ def test_missing_state_keeps_existing_views(project, view_json, view_txt):
     for path, content in views.items():
         path.write_bytes(content)
 
-    result = subprocess.run(**cli(project), capture_output=True, timeout=4)
-
-    assert result.returncode == 0, result.stderr
+    publish(project)
     assert not state_path.exists()
     assert {path: path.read_bytes() for path in views} == views
 
@@ -305,9 +313,7 @@ def test_duplicate_view_url_recovers_explicit_eid_without_submitting(project, ap
     explicit = dict(view_url=url, eid=ep["eid"], title="另一标题", extra="retained")
     view_json.write_text(json.dumps([first, explicit]), encoding="utf-8")
 
-    recovered = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-
-    assert recovered.returncode == 0, recovered.stderr
+    publish(project, base)
     assert requests == [] and not state_path.exists()
     assert json.loads(view_json.read_bytes()) == [dict(first, eid="a", status="success", extra="retained")]
 
@@ -368,13 +374,8 @@ def test_txt_only_recovers_234_links_before_polling_inflight(project, api, view_
     view_txt.write_bytes(b"\n \t\n" + original_links)
     assert not view_json.exists()
     before_poll = []
-
-    def forbidden():
-        before_poll.append((view_json.read_bytes(), view_txt.read_bytes()))
-        return 403, {}
-
     if checkpoint:
-        replies.append(forbidden)
+        replies.append(observe_reply(view_json, view_txt, before_poll, (403, {})))
     result = subprocess.run(**cli(project, base if checkpoint else None), capture_output=True, timeout=4)
 
     if checkpoint:
@@ -403,8 +404,7 @@ def test_partial_json_recovers_txt_history_before_polling(project, api, view_jso
     if overlap == "url":
         published[0] = dict(published[0], title="旧标题")
     state_path.write_text(json.dumps({row["eid"]: row for row in published}), encoding="utf-8")
-    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
+    publish(project)
     assert view_txt.read_bytes() == "".join(f"{row['view_url']}\t{row['title']}\n" for row in published).encode()
 
     # 模拟两份投影来自不同发布时刻；TXT 保留真实发布器写出的历史字节。
@@ -422,13 +422,8 @@ def test_partial_json_recovers_txt_history_before_polling(project, api, view_jso
     else:
         state_path.unlink()
     before_poll = []
-
-    def forbidden():
-        before_poll.append((view_json.read_bytes(), view_txt.read_bytes()))
-        return 403, {}
-
     if checkpoint:
-        replies.append(forbidden)
+        replies.append(observe_reply(view_json, view_txt, before_poll, (403, {})))
     result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
 
     if checkpoint:
@@ -444,11 +439,9 @@ def test_partial_json_recovers_txt_history_before_polling(project, api, view_jso
     expected_urls = list(dict.fromkeys([structured["view_url"], *(row["view_url"] for row in published)]))
     assert len(expected_urls) == (235 if overlap == "episode" else 234)
     expected_rows = [structured, *txt_only]
-    output = (view_json.read_bytes(), view_txt.read_bytes())
+    output = assert_projection(view_json, view_txt, expected_rows)
     assert [row["view_url"] for row in json.loads(output[0])] == expected_urls
     assert [line.split("\t", 1)[0] for line in output[1].decode().split("\n")[:-1]] == expected_urls
-    assert json.loads(output[0]) == expected_rows
-    assert output[1] == "".join(f"{row['view_url']}\t{row['title']}\n" for row in expected_rows).encode()
     if checkpoint:
         assert before_poll == [output]
 
@@ -510,12 +503,7 @@ def test_partial_checkpoint_merges_view_only_and_state_only_successes(project, a
     view_txt.write_text(f"{older['view_url']}\t{older['title']}\n{old['view_url']}\t{old['title']}\n",
                         encoding="utf-8")
     before_poll = []
-
-    def forbidden():
-        before_poll.append((view_json.read_bytes(), view_txt.read_bytes()))
-        return 403, {}
-
-    replies.append(forbidden)
+    replies.append(observe_reply(view_json, view_txt, before_poll, (403, {})))
     result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
 
     assert result.returncode == 1 and "GET /api/task/ http=403" in result.stderr
@@ -549,19 +537,11 @@ def test_success_updates_its_url_without_removing_same_episode_history(
     original_txt = f"{old['view_url']}\t旧标题\n{txt_only['view_url']}\t{txt_only['title']}\n".encode()
     view_txt.write_bytes(original_txt)
     observed = []
-
-    def reply_with_views(reply):
-        def respond():
-            observed.append((view_json.read_bytes(), view_txt.read_bytes()))
-            return reply
-        return respond
-
-    replies.extend(map(reply_with_views, [status("running") if checkpoint == "inflight" else accepted("new"),
-                                         status("completed")]))
+    first_reply = status("running") if checkpoint == "inflight" else accepted("new")
+    for reply in (first_reply, status("completed")):
+        replies.append(observe_reply(view_json, view_txt, observed, reply))
     args = ("--retry-unknown",) if checkpoint == "submitting" else ()
-    result = subprocess.run(**cli(project, base, *args), capture_output=True, timeout=4)
-
-    assert result.returncode == 0, result.stdout + result.stderr
+    publish(project, base, *args)
     if checkpoint != "inflight":
         assert_posts(requests, "a")
     assert [(method, path) for method, path, *_ in requests] == [
@@ -576,13 +556,8 @@ def test_success_updates_its_url_without_removing_same_episode_history(
     final_state = state_path.read_bytes()
     assert json.loads(final_state) == {"a": new}
     expected = [{**old, **new}, txt_only] if same_url else [*historical, new]
-    final_json, final_txt = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(final_json) == expected
-    assert final_txt == "".join(f"{row['view_url']}\t{row['title']}\n" for row in expected).encode()
-
-    restarted = subprocess.run(**cli(project), capture_output=True, timeout=4)
-
-    assert restarted.returncode == 0, restarted.stderr
+    _, final_txt = assert_projection(view_json, view_txt, expected)
+    publish(project)
     assert json.loads(view_json.read_bytes()) == expected
     assert view_txt.read_bytes() == final_txt
     assert state_path.read_bytes() == final_state
@@ -600,18 +575,14 @@ def test_missing_checkpoint_refuses_to_recover_one_of_multiple_explicit_urls(pro
     view_json.write_text(json.dumps([old]), encoding="utf-8")
     replies.append(status("done"))
 
-    produced = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
+    publish(project, base)
     assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/current")]
     state_bytes = state_path.read_bytes()
     assert json.loads(state_bytes) == {"a": current}
-    projection = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(projection[0]) == [old, current]
-    assert projection[1] == "".join(f"{row['view_url']}\t{row['title']}\n" for row in (old, current)).encode()
+    projection = assert_projection(view_json, view_txt, [old, current])
     requests.clear()
 
-    resumed = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-    assert resumed.returncode == 0, resumed.stderr
+    publish(project, base)
     assert requests == [] and state_path.read_bytes() == state_bytes
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
     if checkpoint == "missing":
@@ -662,14 +633,10 @@ def test_fetch_uses_current_success_without_overwriting_from_same_episode_histor
     body_current, body_older = "当前校对稿\n".encode(), "旧校对稿\n".encode()
     replies.extend([status("completed"), (200, body_current), (200, body_older)])
 
-    produced = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-
-    assert produced.returncode == 0, produced.stderr
+    publish(project, base)
     checkpoint = state_path.read_bytes()
     assert json.loads(checkpoint) == expected_state
-    projection = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(projection[0]) == [current, older]
-    assert projection[1] == "".join(f"{row['view_url']}\t{row['title']}\n" for row in (current, older)).encode()
+    projection = assert_projection(view_json, view_txt, [current, older])
     if consumer_checkpoint == "missing":
         state_path.unlink()
     elif consumer_checkpoint == "no-url":
@@ -715,6 +682,60 @@ def test_fetch_uses_current_success_without_overwriting_from_same_episode_histor
         assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
 
 
+@pytest.mark.parametrize(("case", "title", "filenames"), [
+    ("tab", "节目\t续", ["002_节目_续.txt"]),
+    ("same-title", "同名节目", ["001_同名节目.txt", "002_同名节目.txt"]),
+    ("keep-index", "节目", ["002_有编号.txt", "003_节目.txt"]),
+    ("missing-unique", "节目\t续", ["002_节目_续.txt"]),
+    ("missing-state-match", "同名节目", ["001_同名节目.txt", "002_同名节目.txt"]),
+    ("bad-json", "节目", []),
+    ("bad-record", "节目", []),
+])
+def test_fetch_filters_rebuilt_txt_history(project, api, view_json, view_txt, case, title, filenames):
+    base, replies, requests, _ = api
+    same_title = case in ("same-title", "missing-state-match")
+    a = dict(episode("a", 2), title=title)
+    b = dict(episode("b"), title=title if same_title else "有编号｜VOL.2")
+    ep = b if same_title else a
+    numbered = [dict(b, status="success", view_url=f"{base}/view/numbered")] if case == "keep-index" else []
+    current = dict(ep, status="success", view_url=f"{base}/view/current")
+    old = dict(a, status="success", view_url=f"{base}/view/old")
+    state = {row["eid"]: row for row in [*numbered, current]}
+    if case == "missing-state-match":
+        state["a"] = dict(a, status="failed")
+    state_path = write_episodes(project, *([a, b] if same_title or numbered else [a, a]))
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    view_json.write_text(json.dumps([old]), encoding="utf-8")
+    publish(project, LIMIT="1")
+    legacy = dict(eid=f"legacy-view:{old['view_url']}", status="success", view_url=old["view_url"],
+                  title=title.replace("\t", " "))
+    published_txt = view_txt.read_bytes()
+    view_json.unlink()  # 保留实际步骤 2 产出的 TXT，随后用它重建 JSON。
+    publish(project, LIMIT="1")
+    assert json.loads(view_json.read_bytes()) == [legacy, *numbered, current]
+    expected_txt_rows = [legacy, *numbered, dict(current, title=legacy["title"])]
+    assert view_txt.read_bytes() == published_txt == "".join(
+        f"{row['view_url']}\t{row['title']}\n" for row in expected_txt_rows).encode()
+    episodes_path = view_json.with_name("episodes.json")
+    if case.startswith("missing-"):
+        episodes_path.unlink()
+    elif case.startswith("bad-"):
+        episodes_path.write_bytes(b"[" if case == "bad-json" else b"[{}]")
+        failed = subprocess.run(**fetch_cli(project, base))
+        assert failed.returncode == 1 and f"corrupt_transcribe_episodes: {episodes_path}:" in failed.stderr
+        assert not requests and not list((project[1] / "transcripts").iterdir())
+        return
+    downloads = [legacy, current] if same_title else [*numbered, current]
+    bodies = [row["view_url"].encode() + b"\n" for row in downloads]
+    replies.extend((200, body) for body in bodies)
+    fetched = subprocess.run(**fetch_cli(project, base))
+    assert fetched.returncode == 0, fetched.stderr
+    assert [(method, path) for method, path, *_ in requests] == [
+        ("GET", row["view_url"].removeprefix(base) + "?raw=calibrated") for row in downloads]
+    assert {path.name: path.read_bytes() for path in (project[1] / "transcripts").glob("*.txt")} == dict(
+        zip(filenames, bodies, strict=True))
+
+
 @pytest.mark.parametrize("legacy", [False, True], ids=["explicit-eid", "legacy-view-eid"])
 def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(project, api, view_json, view_txt, legacy):
     _, data = project
@@ -722,20 +743,16 @@ def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(projec
     ep = dict(episode("a"), title="节目｜VOL.236")
     state_path = write_episodes(project, *([] if legacy else [ep]))
     old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
-    old_line = f"{old['view_url']}\t{old['title']}\n".encode()
     if legacy:
         # 真实发布者无法从旧 TXT 恢复集 ID 时，会发布合成 ID。
-        view_txt.write_bytes(old_line)
+        view_txt.write_bytes(f"{old['view_url']}\t{old['title']}\n".encode())
         old_row = {key: old[key] for key in ("title", "status", "view_url")}
         old_row["eid"] = f"legacy-view:{old['view_url']}"
     else:
         state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
         old_row = old
-    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
-    old_projection = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(old_projection[0]) == [old_row]
-    assert old_projection[1] == old_line
+    publish(project)
+    old_projection = assert_projection(view_json, view_txt, [old_row])
     if legacy:
         write_episodes(project, ep)
         # 同一 URL 已列入旧清单时，真实 ID 与合成 ID 不同也不算过期。
@@ -753,13 +770,10 @@ def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(projec
     task = dict(task_record("a", "current"), title=ep["title"])
     state_path.write_text(json.dumps({"a": task}), encoding="utf-8")
     replies.append(status("done"))
-    produced = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
+    publish(project, base)
     checkpoint = state_path.read_bytes()
     current = dict(task, status="success", view_url=f"{base}/view/view-current")
-    expected_state = {"a": current}
-    if legacy:
-        expected_state[old_row["eid"]] = old_row
+    expected_state = {"a": current, old_row["eid"]: old_row} if legacy else {"a": current}
     assert json.loads(checkpoint) == expected_state
     assert json.loads(view_json.read_bytes()) == [old_row, current]
     # 模拟步骤 2 在新检查点落盘后、旧清单被替换前退出。
@@ -794,8 +808,7 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(
     transcripts = data / "transcripts"
     transcript, meta = transcripts / filename, transcripts / ".transcript_meta.json"
     fetch = fetch_cli(project, base)
-    submitted = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert submitted.returncode == 0, submitted.stderr
+    publish(project)
     old_projection = view_json.read_bytes()
     assert json.loads(old_projection) == [old]
     old_body, current_body = "旧校对稿\n".encode(), "当前校对稿\n".encode()
@@ -820,12 +833,10 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(
     current_task = dict(task_record("a", "current"), title=ep["title"])
     state_path.write_text(json.dumps({"a": current_task}), encoding="utf-8")
     replies.extend([status("done"), (200, current_body)])
-    produced = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
+    publish(project, base)
     current = dict(current_task, status="success", view_url=f"{base}/view/view-current")
     assert json.loads(state_path.read_bytes()) == {"a": current}
-    assert json.loads(view_json.read_bytes()) == [old, current]
-    assert view_txt.read_bytes() == "".join(f"{row['view_url']}\t{row['title']}\n" for row in (old, current)).encode()
+    assert_projection(view_json, view_txt, [old, current])
 
     fetched_current = subprocess.run(**fetch)
     assert fetched_current.returncode == 0, fetched_current.stderr
@@ -867,11 +878,8 @@ def test_fetch_rejects_invalid_submit_state_before_touching_outputs(project, api
     state_path = write_episodes(project, ep)
     old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
     state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
-    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
-    projection = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(projection[0]) == [old]
-    assert projection[1] == f"{old['view_url']}\t{old['title']}\n".encode()
+    publish(project)
+    projection = assert_projection(view_json, view_txt, [old])
     transcript = data / "transcripts" / "236_节目.txt"
     original = "保留现有稿件\n".encode()
     transcript.write_bytes(original)
@@ -1031,9 +1039,7 @@ def test_acceptance_is_durable_before_poll_and_restart_does_not_post(project, ap
 
     requests.clear()
     replies.extend([status("running"), status("completed")])
-    result = subprocess.run(**cli(project, base, POLL_TIMEOUT="1"), capture_output=True, timeout=4)
-
-    assert result.returncode == 0, result.stdout + result.stderr
+    publish(project, base, POLL_TIMEOUT="1")
     assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/original")] * 2
     assert json.loads(state_path.read_bytes()) == {
         "a": dict(task_record("a", "original"), status="success", view_url=f"{base}/view/view-original")}
@@ -1062,9 +1068,7 @@ def test_resumed_running_task_times_out_without_resubmitting(project, api):
     assert timed_out.returncode == 1 and "timed_out_eids=['a']" in timed_out.stdout
 
     replies.append(status("completed"))
-    resumed = subprocess.run(**cli(project, base, LIMIT="1"), capture_output=True, timeout=4)
-
-    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    publish(project, base, LIMIT="1")
     assert requests[request_count:] == [("GET", "/api/task/original", "Bearer test-token", b"", original)] * 2
     assert json.loads(state_path.read_bytes())["a"] == dict(
         task_record("a", "original"), status="success", view_url=f"{base}/view/view-original")
@@ -1110,9 +1114,7 @@ def test_explicit_retry_unknown_submits_after_manual_confirmation(project, api):
     base, replies, requests, _ = api
     replies.extend([accepted("confirmed"), status("done")])
 
-    result = subprocess.run(**cli(project, base, "--retry-unknown"), capture_output=True, timeout=4)
-
-    assert result.returncode == 0, result.stderr
+    publish(project, base, "--retry-unknown")
     assert_posts(requests, "a")
     assert json.loads(requests[0][-1]) == {"a": intent_record("a")}
     assert json.loads(state_path.read_bytes())["a"]["status"] == "success"
@@ -1186,11 +1188,8 @@ def test_malformed_success_response_preserves_checkpoint_and_outputs(
     state_path = write_episodes(project, episode("previous"))
     state = {"previous": previous}
     state_path.write_text(json.dumps(state), encoding="utf-8")
-    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
-    projection = view_json.read_bytes(), view_txt.read_bytes()
-    assert json.loads(projection[0]) == [previous]
-    assert projection[1] == f"{previous['view_url']}\t{previous['title']}\n".encode()
+    publish(project)
+    projection = assert_projection(view_json, view_txt, [previous])
     write_episodes(project, episode("previous"), episode("a"), episode("b", 2))
     if method == "GET":
         state["a"] = task_record("a", "original")
@@ -1231,8 +1230,7 @@ def test_unsafe_identifiers_preserve_views_and_keep_post_intent(project, api, vi
     state_path = write_episodes(project, episode("previous"))
     state = {"previous": previous}
     state_path.write_text(json.dumps(state), encoding="utf-8")
-    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
-    assert produced.returncode == 0, produced.stderr
+    publish(project)
     original_view = view_json.read_bytes() + b"\n"
     assert json.loads(original_view) == [previous]
     assert view_txt.read_bytes() == f"{previous['view_url']}\t{previous['title']}\n".encode()
