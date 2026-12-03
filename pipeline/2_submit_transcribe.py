@@ -79,8 +79,17 @@ def api_status(task_id):
 
 
 def load_state():
+    def reject_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: "
+                                 f"duplicate_json_key_in_state: key={key!r}")
+            obj[key] = value
+        return obj
+
     try:
-        state = json.loads(STATE.read_text(encoding="utf-8"))
+        state = json.loads(STATE.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
     except FileNotFoundError:
         return None
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -172,6 +181,7 @@ def main():
           f"resumed={len(inflight)}")
 
     pi = backpressure = 0
+    timed_out = []
 
     def start(ep, attempts):
         nonlocal backpressure
@@ -218,7 +228,7 @@ def main():
             st = api_status(record["task_id"])
             if st in TERMINAL_OK:
                 record.update(status="success", view_url=f"{VIEW_BASE}/view/{record['view_token']}")
-            elif st in TERMINAL_BAD or time.time() - info["started"] > POLL_TIMEOUT:
+            elif st in TERMINAL_BAD:
                 if info["attempts"] <= MAX_RETRY and eid in episodes:
                     if paused:
                         continue
@@ -236,6 +246,10 @@ def main():
                         continue
                 record.update(status="failed", attempts=info["attempts"])
             else:
+                if time.time() - info["started"] > POLL_TIMEOUT:
+                    # 本地停止轮询，远端可能仍占用并发额度；下次从原任务续跑。
+                    timed_out.append(eid)
+                    del inflight[eid]
                 continue
             del inflight[eid]
             save_state(state)
@@ -243,20 +257,23 @@ def main():
                 write_outputs(state)
             print(f"[{record['status']}] eid={eid} (inflight={len(inflight)})")
 
-        while not paused and pi < len(pending) and len(inflight) < CONCURRENCY:
+        while not paused and pi < len(pending) and len(inflight) + len(timed_out) < CONCURRENCY:
             outcome = start(pending[pi], 1)
             if outcome == "backpressure":
                 break
             pi += 1
         if backpressure >= MAX_BACKPRESSURE:
             break
+        if timed_out and not inflight and len(timed_out) >= CONCURRENCY:
+            break
         if inflight or pi < len(pending):
             time.sleep(POLL_INTERVAL)
 
     n_ok = sum(1 for record in state.values() if record["status"] == "success")
     failed = sorted(eid for eid, record in state.items() if record["status"] == "failed")
-    print(f"[done] success={n_ok} failed={len(failed)} failed_eids={failed} -> {VIEW_JSON}")
-    return int(bool(failed) or backpressure >= MAX_BACKPRESSURE)
+    print(f"[done] success={n_ok} failed={len(failed)} failed_eids={failed} "
+          f"timed_out_eids={sorted(timed_out)} -> {VIEW_JSON}")
+    return int(bool(failed or timed_out) or backpressure >= MAX_BACKPRESSURE)
 
 
 if __name__ == "__main__":

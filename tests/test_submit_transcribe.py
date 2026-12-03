@@ -208,6 +208,28 @@ def test_corrupt_state_preserves_authority_and_views(project, api, damaged):
     assert requests == []
 
 
+@pytest.mark.parametrize(("damaged", "key"), [
+    (b'{"a":{"status":"success","view_url":"https://first"},'
+     b'"a":{"status":"success","view_url":"https://second"}}', "a"),
+    (b'{"a":{"status":"success","view_url":"https://first","view_url":"https://second"}}', "view_url"),
+], ids=["duplicate-eid", "duplicate-record-field"])
+def test_duplicate_state_key_preserves_state_and_views(project, damaged, key):
+    _, data = project
+    state_path = write_episodes(project)
+    state_path.write_bytes(damaged)
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    view_json.write_bytes(b"[{}]")
+    view_txt.write_bytes(b"previous view\n")
+
+    result = subprocess.run(**cli(project), capture_output=True, timeout=4)
+
+    assert result.returncode == 1
+    assert f"corrupt_transcribe_state: {state_path}: duplicate_json_key_in_state: key={key!r}" in result.stderr
+    assert state_path.read_bytes() == damaged
+    assert view_json.read_bytes() == b"[{}]"
+    assert view_txt.read_bytes() == b"previous view\n"
+
+
 def test_acceptance_is_durable_before_poll_and_restart_does_not_post(project, api):
     state_path = write_episodes(project, episode("a"))
     base, replies, requests, polled = api
@@ -234,6 +256,37 @@ def test_acceptance_is_durable_before_poll_and_restart_does_not_post(project, ap
     assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/original")] * 2
     assert json.loads(state_path.read_bytes()) == {
         "a": dict(task_record("a", "original"), status="success", view_url=f"{base}/view/view-original")}
+
+
+def test_resumed_running_task_times_out_without_resubmitting(project, api):
+    state_path = write_episodes(project, episode("a"))
+    base, replies, requests, _ = api
+    replies.extend([accepted("original"), (403, {})])
+
+    first = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert first.returncode == 1 and "transcribe_global_http_error" in first.stderr
+    original = state_path.read_bytes()
+    assert json.loads(original) == {"a": task_record("a", "original")}
+    assert requests[-1] == ("GET", "/api/task/original", "Bearer test-token", b"", original)
+    request_count = len(requests)
+    write_episodes(project, episode("a"), episode("b", 2))
+    replies.append(status("running"))
+
+    timed_out = subprocess.run(**cli(project, base, POLL_TIMEOUT="0"), capture_output=True, timeout=4)
+
+    assert requests[request_count:] == [("GET", "/api/task/original", "Bearer test-token", b"", original)]
+    assert_posts(requests, "a")
+    assert state_path.read_bytes() == original
+    assert timed_out.returncode == 1 and "timed_out_eids=['a']" in timed_out.stdout
+
+    replies.append(status("completed"))
+    resumed = subprocess.run(**cli(project, base, LIMIT="1"), capture_output=True, timeout=4)
+
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert requests[request_count:] == [("GET", "/api/task/original", "Bearer test-token", b"", original)] * 2
+    assert json.loads(state_path.read_bytes())["a"] == dict(
+        task_record("a", "original"), status="success", view_url=f"{base}/view/view-original")
 
 
 def test_crash_before_receipt_leaves_durable_intent_and_restart_never_posts(project, api):
