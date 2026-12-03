@@ -22,6 +22,7 @@ import urllib.request
 import urllib.error
 from collections import Counter
 from http.client import IncompleteRead
+from urllib.parse import urlsplit
 
 import _common as C
 
@@ -34,7 +35,8 @@ VIEW_JSON = DD / "episodes" / "view_urls.json"
 VIEW_TXT = DD / "episodes" / "view_urls.txt"
 STATE = DD / "state" / "submit_state.json"
 
-API_BASE = os.environ.get("TRANSCRIBE_API_BASE", "").rstrip("/")
+API_BASE_SETTING = os.environ.get("TRANSCRIBE_API_BASE")
+API_BASE = (API_BASE_SETTING or "").rstrip("/")
 TOKEN = os.environ.get("TRANSCRIBE_TOKEN", "")
 VIEW_BASE = (os.environ.get("VIEW_API_BASE") or API_BASE).rstrip("/")
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "2"))
@@ -49,6 +51,17 @@ TERMINAL_BAD = {"failed", "error"}
 TASK_ID_NOT_FOUND = object()  # 区分 HTTP 错误码和正常响应中的 status 字符串。
 GLOBAL_HTTP_ERRORS = {401, 403, 404, 405}
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def is_http_url(url):
+    if any(char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        parts.port  # urlsplit 本身不检查端口格式和范围。
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
 def api_post(path, body):
@@ -127,11 +140,33 @@ def load_state():
     return state
 
 
+def read_txt_views():
+    error = f"[fatal] corrupt_transcribe_views: {VIEW_TXT}"
+    try:
+        text = VIEW_TXT.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except UnicodeDecodeError as e:
+        raise SystemExit(f"{error}: {e}") from e
+    rows = []
+    for number, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
+            continue
+        url, tab, title = line.partition("\t")
+        if not tab or not is_http_url(url):
+            raise SystemExit(f"{error}: invalid record line={number}")
+        rows.append({"view_url": url, "title": title})
+    return rows
+
+
 def merge_existing_views(state, episodes):
     try:
         rows = read_strict_json(VIEW_JSON, "views")
     except FileNotFoundError:
-        return {}
+        rows = read_txt_views()
+        from_txt = True
+    else:
+        from_txt = False
     error = f"[fatal] corrupt_transcribe_views: {VIEW_JSON}"
     if not isinstance(rows, list):
         raise SystemExit(f"{error}: expected an array")
@@ -147,8 +182,10 @@ def merge_existing_views(state, episodes):
                 raise SystemExit(f"{error}: invalid or duplicate eid at index={index}")
             explicit_eids.add(eid)
 
-    # 旧版投影没有 eid；只在标题和日期唯一匹配时关联节目，否则按链接保留。
+    # 旧 JSON 用标题和日期匹配；TXT 只有标题，不补造日期，保持旧链接顺序。
     def metadata(row):
+        if from_txt:
+            return (row.get("title", ""),)
         return row.get("title", ""), row.get("pubDate", "")
 
     episode_by_metadata = {metadata(ep): ep["eid"] for ep in episodes}
@@ -215,12 +252,14 @@ def main():
     parser.add_argument("--retry-unknown", action="store_true",
                         help="after manual verification, retry episodes left in submitting")
     retry_unknown = parser.parse_args().retry_unknown
+    if API_BASE_SETTING is not None and not is_http_url(API_BASE):
+        raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host")
     loaded_state = load_state()
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
     existing_views = merge_existing_views(state, eps)
-    if loaded_state is not None:
+    if loaded_state is not None or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
         write_outputs(state, existing_views)
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
     if not retry_unknown:
@@ -241,6 +280,8 @@ def main():
 
     pi = backpressure = 0
     timed_out = []
+    # 等槽期间缓存终态；原任务检查点保持不变，供进程重启时恢复。
+    deferred_retries = set()
 
     def start(ep, attempts):
         nonlocal backpressure
@@ -287,15 +328,22 @@ def main():
         occupied = len(inflight) + len(timed_out)
         for eid, info in list(inflight.items()):
             record = state[eid]
-            st = api_status(record["task_id"])
+            deferred = eid in deferred_retries
+            st = "failed" if deferred else api_status(record["task_id"])
             if st is TASK_ID_NOT_FOUND:
                 record.update(status="failed", error_code="task_id_not_found")
             elif st in TERMINAL_OK:
                 record.update(status="success", view_url=f"{VIEW_BASE}/view/{record['view_token']}")
             elif st in TERMINAL_BAD:
                 if info["attempts"] <= MAX_RETRY and eid in episodes:
+                    # 当前任务已终态，其他因容量延后的终态任务也不占槽。
+                    active = len(inflight) - len(deferred_retries) - (not deferred)
+                    if active + len(timed_out) >= CONCURRENCY:
+                        deferred_retries.add(eid)
+                        continue
                     if paused:
                         continue
+                    deferred_retries.discard(eid)
                     outcome = start(episodes[eid], info["attempts"] + 1)
                     if outcome == "accepted":
                         polling = True
@@ -327,6 +375,7 @@ def main():
             backpressure = 0
             if waiting_for_slot:
                 paused = False
+        # 新任务补位时给检查点仍在 inflight 中的待重投任务预留槽位。
         while not paused and pi < len(pending) and len(inflight) + len(timed_out) < CONCURRENCY:
             outcome = start(pending[pi], 1)
             if outcome == "backpressure":
@@ -334,7 +383,7 @@ def main():
             pi += 1
         if backpressure >= MAX_BACKPRESSURE and not polling:
             break
-        if timed_out and not inflight and len(timed_out) >= CONCURRENCY:
+        if timed_out and len(inflight) == len(deferred_retries) and len(timed_out) >= CONCURRENCY:
             break
         if inflight or pi < len(pending):
             time.sleep(POLL_INTERVAL)
