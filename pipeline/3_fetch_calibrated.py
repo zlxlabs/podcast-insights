@@ -8,7 +8,7 @@
 view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSCRIBE_API_BASE）。
 
 用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py [--force]
-默认保留标题匹配的有效转录稿；--force 才刷新有效稿。
+默认保留同源（eid、原题、view_url 均相同）的有效转录稿；--force 强制刷新。
 同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录，不参与下游按编号匹配。
 """
 import argparse
@@ -29,12 +29,15 @@ KEY = CFG["key"]
 DD = C.ensure_dirs(KEY)
 VIEW_JSON = DD / "episodes" / "view_urls.json"
 OUT_DIR = DD / "transcripts"
+META_JSON = OUT_DIR / ".transcript_meta.json"
 
 API_BASE = (os.environ.get("VIEW_API_BASE")
             or os.environ.get("TRANSCRIBE_API_BASE", "")).rstrip("/")
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 VOL_RE = re.compile(r'VOL[._]?\s*0*(\d+)', re.IGNORECASE)
+MARKUP_START = re.compile(r'[\s\ufeff]*<(?:!doctype|html|head|body|\?xml|error|errorresponse)\b',
+                          re.IGNORECASE)
 
 
 def vol_num(title, fallback):
@@ -52,10 +55,21 @@ def token_from_url(view_url):
     return view_url.rstrip('/').split('/view/')[-1].split('?')[0]
 
 
-def fetch_calibrated(token):
+def fetch_calibrated(token, filename):
     url = f"{API_BASE}/view/{urllib.parse.quote(token)}?raw=calibrated"
     with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as r:
-        return r.status, r.read().decode("utf-8")
+        code = r.status
+        if code != 200:
+            raise SystemExit(f"[fatal] {filename}: code={code}")
+        content_type = r.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if content_type != "text/plain":
+            raise SystemExit(f"[fatal] {filename}: unexpected content type {content_type!r}")
+        text = r.read().decode("utf-8")
+    if not text.strip():
+        raise SystemExit(f"[fatal] {filename}: code={code} len={len(text)}")
+    if MARKUP_START.match(text):
+        raise SystemExit(f"[fatal] {filename}: HTML/XML response is not a transcript")
+    return text
 
 
 def main():
@@ -72,14 +86,22 @@ def main():
                              f"{by_vol[num].get('title', '')!r} / {title!r}")
         by_vol[num] = row
 
+    metadata = json.loads(META_JSON.read_text(encoding="utf-8")) if META_JSON.exists() else {}
+    if not isinstance(metadata, dict):
+        raise SystemExit(f"[fatal] {META_JSON}: expected an object keyed by transcript filename")
+
     saved = skipped = 0
     for num, row in by_vol.items():
         title = row.get("title", "")
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
+        source = {key: row.get(key) for key in ("eid", "title", "view_url")}
+        view_url = source["view_url"]
+        same_source = (source["eid"] and view_url and source["title"] is not None
+                       and metadata.get(fpath.name) == source)
         # 无 VOL 的序号会漂移；编号相同不能证明是同一期。
         displaced = sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
         reuse = False
-        if fpath.exists() and not args.force:
+        if not args.force and same_source and fpath.exists():
             try:
                 local = fpath.read_text(encoding="utf-8")
             except UnicodeDecodeError:
@@ -90,13 +112,12 @@ def main():
         if not reuse:
             if not API_BASE:
                 raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
-            view_url = row.get("view_url", "")
             if not view_url:
                 raise SystemExit(f"[fatal] {fpath.name}: no view_url")
-            code, text = fetch_calibrated(token_from_url(view_url))
-            if code != 200 or not text.strip():
-                raise SystemExit(f"[fatal] {fpath.name}: code={code} len={len(text)}")
+            text = fetch_calibrated(token_from_url(view_url), fpath.name)
             C.atomic_write_text(fpath, text)
+            metadata[fpath.name] = source
+            C.atomic_write_text(META_JSON, json.dumps(metadata, ensure_ascii=False, indent=2))
 
         if displaced:
             # 步骤 5/6 按编号查稿：保留错名旧稿字节，但不留在活动文件集合。
