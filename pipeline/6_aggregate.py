@@ -14,7 +14,9 @@
 用法：
   PODCAST=feihua python pipeline/6_aggregate.py            # 校验 + 聚合
   PODCAST=feihua python pipeline/6_aggregate.py --list-bad # 只吐缺失/非法集号（逗号分隔，喂回 workflow 的 vols）
+  --allow-shrink 允许集数/推荐条数缩水或引文验证退化（不跳过旧 JSON 校验）。
 """
+from collections import Counter
 import glob
 import json
 import os
@@ -67,7 +69,16 @@ def transcript_path(vol):
 def load_transcript(vol, cache):
     if vol not in cache:
         p = transcript_path(vol)
-        cache[vol] = open(p, encoding="utf-8").read() if p else ""
+        text = ""
+        if p:
+            try:
+                with open(p, encoding="utf-8") as transcript:
+                    text = transcript.read()
+            except UnicodeDecodeError as exc:
+                raise SystemExit(f"[fatal] invalid UTF-8 transcript: {p}: {exc}") from exc
+            if not text.strip():
+                raise SystemExit(f"[fatal] empty transcript: {p}")
+        cache[vol] = text
     return cache[vol]
 
 
@@ -110,6 +121,7 @@ def main():
     tcache, rows = {}, []
     counts = {c: 0 for c in CATS}
     unverified = 0
+    transcript_unverified_episodes = set()
     place_unlocated = 0
     by_rec = {}
 
@@ -126,6 +138,8 @@ def main():
                 verified = quote_hit(item.get("quote", ""), text, ntext)
                 if not verified:
                     unverified += 1
+                    if text:
+                        transcript_unverified_episodes.add(vol)
                 rec = item.get("recommender", "")
                 key = rec if rec in KNOWN_REC else "其他"
                 by_rec[key] = by_rec.get(key, 0) + 1
@@ -140,18 +154,65 @@ def main():
                               if r["category"] == "place" and r["city_key"]})
 
     episodes = A.build_episodes(present, ep_meta)
+    transcript_unverified_episodes = sorted(transcript_unverified_episodes)
+    if transcript_unverified_episodes:
+        print(f"[warn] transcript_unverified_episodes={transcript_unverified_episodes}", file=sys.stderr)
 
     out_json = DD / "recommendations_all.json"
-    out_json.write_text(json.dumps({
+    if out_json.exists():
+        try:
+            previous = json.loads(out_json.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"[fatal] corrupt_existing_aggregate_json: {out_json}: {exc}") from exc
+        if not (isinstance(previous, dict) and isinstance(previous.get("episodes"), list)) or any(
+            not isinstance(ep, dict) or type(ep.get("vol")) is not int or ep["vol"] < 1
+            for ep in previous["episodes"]
+        ):
+            raise SystemExit(f"[fatal] invalid_existing_aggregate_episodes: {out_json}")
+        old_rows = previous.get("items")
+        if not isinstance(old_rows, list) or any(
+            not isinstance(row, dict) or type(row.get("vol")) is not int or row["vol"] < 1
+            or not isinstance(row.get("quote_unverified"), bool)
+            for row in old_rows
+        ):
+            raise SystemExit(f"[fatal] invalid_existing_aggregate_items: {out_json}")
+        if "--allow-shrink" not in sys.argv:
+            old_vols = {ep["vol"] for ep in previous["episodes"]}
+            lost = sorted(old_vols - present.keys())
+            old_counts = Counter(row["vol"] for row in old_rows)
+            new_counts = Counter(row["vol"] for row in rows)
+            emptied = sorted((old_counts.keys() & present.keys()) - new_counts.keys())
+            # 只比较既有集号，避免不同集互相抵消或新增集被算作退化。
+            old_unverified_by_vol = Counter(row["vol"] for row in old_rows if row["quote_unverified"])
+            new_unverified_by_vol = Counter(row["vol"] for row in rows if row["quote_unverified"])
+            unverified_increased = sorted(vol for vol in old_vols
+                                          if new_unverified_by_vol[vol] > old_unverified_by_vol[vol])
+            verified_decreased = sorted(vol for vol in old_vols
+                                        if new_counts[vol] - new_unverified_by_vol[vol]
+                                        < old_counts[vol] - old_unverified_by_vol[vol])
+            if lost or emptied or len(rows) < len(old_rows) or unverified_increased or verified_decreased:
+                old_unverified = old_unverified_by_vol.total()
+                old_verified = len(old_rows) - old_unverified
+                new_verified = len(rows) - unverified
+                raise SystemExit(f"[fatal] aggregate_shrink_rejected lost_vols={lost} "
+                                 f"emptied_vols={emptied} total_items={len(old_rows)}->{len(rows)} "
+                                 f"quote_unverified={old_unverified}->{unverified} "
+                                 f"quote_verified={old_verified}->{new_verified} "
+                                 f"quote_unverified_increased_vols={unverified_increased} "
+                                 f"quote_verified_decreased_vols={verified_decreased}; "
+                                 "use --allow-shrink to publish anyway")
+
+    json_text = json.dumps({
         "podcast": {"key": KEY, "name": CFG.get("name", "")},
         "stats": {"episodes_with_data": len(present), "missing": missing,
                   "invalid": invalid, "counts": counts, "total_items": len(rows),
                   "quote_unverified": unverified, "by_recommender": by_rec,
+                  "transcript_unverified_episodes": transcript_unverified_episodes,
                   "place_unlocated": place_unlocated,
                   "distinct_cities": len(distinct_cities)},
         "episodes": episodes,
         "items": rows,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2)
 
     lines = [f"# 《{CFG.get('name','')}》推荐总清单\n"]
     lines.append(f"- 覆盖集数：{len(present)}/{TOTAL}　推荐总条数：{len(rows)}"
@@ -186,7 +247,8 @@ def main():
                 lines.append(f"\n### {cur}\n")
             lines.append(fmt(r))
 
-    (DD / "recommendations_all.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    C.atomic_write_text(out_json, json_text)
+    C.atomic_write_text(DD / "recommendations_all.md", "\n".join(lines) + "\n")
     print(f"[aggregate] items={len(rows)} unverified={unverified}")
     print(f"  -> {out_json}")
     print(f"  -> {DD/'recommendations_all.md'}")

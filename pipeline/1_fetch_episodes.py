@@ -76,12 +76,9 @@ def init_identity() -> None:
 
 
 def save_identity() -> None:
-    try:
-        TOKEN_STATE.write_text(json.dumps({
-            "accessToken": _ACCESS, "refreshToken": _REFRESH, "deviceId": _DEVICE,
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as exc:
-        print(f"[token] warn: save state failed: {exc}")
+    C.atomic_write_text(TOKEN_STATE, json.dumps({
+        "accessToken": _ACCESS, "refreshToken": _REFRESH, "deviceId": _DEVICE,
+    }, ensure_ascii=False, indent=2))
 
 
 def build_headers() -> dict:
@@ -286,8 +283,8 @@ def main() -> int:
     raw = fetch_all(pid)
     slim_eps = [slim(e) for e in raw]
 
-    (OUT_DIR / "episodes_raw.json").write_text(
-        json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    C.atomic_write_text(OUT_DIR / "episodes_raw.json",
+                        json.dumps(raw, ensure_ascii=False, indent=2))
     C.atomic_write_text(OUT_DIR / "episodes.json",
                         json.dumps(slim_eps, ensure_ascii=False, indent=2))
     print(f"[done] total={len(slim_eps)} -> {OUT_DIR/'episodes.json'}")
