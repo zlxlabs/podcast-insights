@@ -20,6 +20,7 @@ import os
 import time
 import urllib.request
 import urllib.error
+from collections import Counter
 from http.client import IncompleteRead
 
 import _common as C
@@ -45,6 +46,7 @@ MAX_BACKPRESSURE = 3
 
 TERMINAL_OK = {"success", "completed", "done"}
 TERMINAL_BAD = {"failed", "error"}
+TASK_ID_NOT_FOUND = object()  # 区分 HTTP 错误码和正常响应中的 status 字符串。
 GLOBAL_HTTP_ERRORS = {401, 403, 404, 405}
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -70,7 +72,14 @@ def api_status(task_id):
             d = json.loads(r.read().decode())
             return d.get("data", d).get("status", "?")
     except urllib.error.HTTPError as e:
-        e.close()
+        with e:
+            if e.code == 404:
+                try:
+                    body = json.loads(e.read())
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    body = None
+                if isinstance(body, dict) and body.get("error_code") == "task_id_not_found":
+                    return TASK_ID_NOT_FOUND
         if e.code in GLOBAL_HTTP_ERRORS:
             raise SystemExit(f"[fatal] transcribe_global_http_error: GET /api/task/ http={e.code}") from e
         return "poll_err"
@@ -110,6 +119,46 @@ def load_state():
         if not valid:
             raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: invalid record eid={eid!r}")
     return state
+
+
+def merge_existing_views(state, episodes):
+    try:
+        rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise SystemExit(f"[fatal] corrupt_transcribe_views: {VIEW_JSON}: {e}") from e
+    error = f"[fatal] corrupt_transcribe_views: {VIEW_JSON}"
+    if not isinstance(rows, list):
+        raise SystemExit(f"{error}: expected an array")
+    explicit_eids = set()
+    for index, row in enumerate(rows):
+        if (not isinstance(row, dict)
+                or not isinstance(row.get("view_url"), str) or not row["view_url"].strip()
+                or not all(isinstance(row.get(key, ""), str) for key in ("title", "pubDate"))):
+            raise SystemExit(f"{error}: invalid record index={index}")
+        if "eid" in row:
+            eid = row["eid"]
+            if not isinstance(eid, str) or not eid.strip() or eid in explicit_eids:
+                raise SystemExit(f"{error}: invalid or duplicate eid at index={index}")
+            explicit_eids.add(eid)
+
+    # 旧版投影没有 eid；只在标题和日期唯一匹配时关联节目，否则按链接保留。
+    def metadata(row):
+        return row.get("title", ""), row.get("pubDate", "")
+
+    episode_by_metadata = {metadata(ep): ep["eid"] for ep in episodes}
+    episode_counts = Counter(map(metadata, episodes))
+    view_counts = Counter(map(metadata, rows))
+    for row in rows:
+        eid = row.get("eid")
+        if eid is None:
+            key = metadata(row)
+            if all(key) and episode_counts[key] == view_counts[key] == 1:
+                eid = episode_by_metadata[key]
+            if eid is None or eid in explicit_eids:
+                eid = f"legacy-view:{row['view_url']}"
+        state.setdefault(eid, dict(row, eid=eid, status="success"))
 
 
 def save_state(state):
@@ -156,16 +205,16 @@ def main():
     parser.add_argument("--retry-unknown", action="store_true",
                         help="after manual verification, retry episodes left in submitting")
     retry_unknown = parser.parse_args().retry_unknown
-    state = load_state()
-    if state is None:
-        state = {}
-    else:
+    loaded_state = load_state()
+    state = {} if loaded_state is None else loaded_state
+    eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
+                 key=lambda x: x.get("pubDate", ""))
+    merge_existing_views(state, eps)
+    if loaded_state is not None:
         write_outputs(state)
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
     if not retry_unknown:
         require_submit_confirmation(unknown)
-    eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
-                 key=lambda x: x.get("pubDate", ""))
     episodes = {ep["eid"]: ep for ep in eps}
     pending = [ep for ep in (eps[:LIMIT] if LIMIT else eps)
                if state.get(ep["eid"], {}).get("status") not in ("success", "inflight")
@@ -226,7 +275,9 @@ def main():
         for eid, info in list(inflight.items()):
             record = state[eid]
             st = api_status(record["task_id"])
-            if st in TERMINAL_OK:
+            if st is TASK_ID_NOT_FOUND:
+                record.update(status="failed", error_code="task_id_not_found")
+            elif st in TERMINAL_OK:
                 record.update(status="success", view_url=f"{VIEW_BASE}/view/{record['view_token']}")
             elif st in TERMINAL_BAD:
                 if info["attempts"] <= MAX_RETRY and eid in episodes:

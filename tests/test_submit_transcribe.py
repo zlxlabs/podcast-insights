@@ -89,7 +89,7 @@ def api(project):
                 code, payload = reply
                 self.send_response(code)
                 self.end_headers()
-                self.wfile.write(json.dumps(payload).encode())
+                self.wfile.write(payload if isinstance(payload, bytes) else json.dumps(payload).encode())
             else:
                 self.close_connection = True  # 传输中断，没有 HTTP 响应
             if self.command == "GET":
@@ -180,6 +180,99 @@ def test_missing_state_keeps_existing_views(project):
     assert result.returncode == 0, result.stderr
     assert not state_path.exists()
     assert {path: path.read_bytes() for path in views} == views
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["with-eids", "legacy-without-eids"])
+def test_existing_views_survive_first_acceptance_and_restart(project, api, legacy):
+    _, data = project
+    base, replies, requests, _ = api
+    old = [episode(f"old-{i:03}") for i in range(234)]
+    state_path = write_episodes(project, *old[:-1], episode("new", 2))
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    rows = [dict(status="success", title=ep["title"], pubDate=ep["pubDate"],
+                 view_url=f"https://fixture/view/{ep['eid']}") for ep in old]
+    if not legacy:
+        for ep, row in zip(old, rows, strict=True):
+            row["eid"] = ep["eid"]
+    original_json = json.dumps(rows, ensure_ascii=False).encode()
+    original_txt = "".join(f"{row['view_url']}\t{row['title']}\n" for row in rows).encode()
+    view_json.write_bytes(original_json)
+    view_txt.write_bytes(original_txt)
+    replies.extend([accepted("new"), (403, {})])
+
+    first = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert first.returncode == 1 and "GET /api/task/ http=403" in first.stderr
+    assert view_json.read_bytes() == original_json and view_txt.read_bytes() == original_txt
+    checkpoint = json.loads(state_path.read_bytes())
+    assert requests[1][-1] == state_path.read_bytes()
+    assert checkpoint.pop("new") == task_record("new", "new", day=2)
+    assert set(checkpoint) >= {ep["eid"] for ep in old[:-1]}
+    assert [(row["view_url"], row["status"]) for row in checkpoint.values()] == [
+        (row["view_url"], "success") for row in rows]
+
+    replies.append((403, {}))
+    restarted = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert restarted.returncode == 1 and "GET /api/task/ http=403" in restarted.stderr
+    assert_posts(requests, "new")
+    assert [(method, path) for method, path, *_ in requests[1:]] == [
+        ("GET", "/api/task/new"), ("GET", "/api/task/new")]
+    assert [row["view_url"] for row in json.loads(view_json.read_bytes())] == [
+        row["view_url"] for row in rows]
+    assert view_txt.read_bytes() == original_txt
+
+
+def test_partial_checkpoint_merges_view_only_and_state_only_successes(project, api):
+    _, data = project
+    base, replies, requests, _ = api
+    state_path = write_episodes(project, episode("inflight"))
+    known = dict(task_record("known", "k", day=2), status="success", view_url="https://fixture/view/k")
+    old = dict(task_record("old", "o"), status="success", view_url="https://fixture/view/o")
+    state_path.write_text(json.dumps({"inflight": task_record("inflight", "t"), "known": known}),
+                          encoding="utf-8")
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    view_json.write_text(json.dumps([old]), encoding="utf-8")
+    view_txt.write_text(f"{old['view_url']}\t{old['title']}\n", encoding="utf-8")
+    before_poll = []
+
+    def forbidden():
+        before_poll.append((view_json.read_bytes(), view_txt.read_bytes()))
+        return 403, {}
+
+    replies.append(forbidden)
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode == 1 and "GET /api/task/ http=403" in result.stderr
+    assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/t")]
+    assert before_poll == [(json.dumps([old, known], ensure_ascii=False, indent=2).encode(),
+                            "https://fixture/view/o\t节目 old\nhttps://fixture/view/k\t节目 known\n".encode())]
+
+
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["no-checkpoint", "with-checkpoint"])
+@pytest.mark.parametrize("damaged", [b"[", b"[\xff]", b"{}", b"[{}]", b'[{"view_url":"  "}]',
+                                     b'[{"eid":42,"view_url":"https://fixture/view/old"}]'],
+                         ids=["truncated", "invalid-utf8", "not-array", "missing-url", "blank-url", "bad-eid"])
+def test_corrupt_views_halt_without_mutating_projection_or_state(project, api, checkpoint, damaged):
+    _, data = project
+    base, _, requests, _ = api
+    state_path = write_episodes(project, episode("pending"))
+    if checkpoint:
+        state_path.write_bytes(b"{}\n")
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    view_json.write_bytes(damaged)
+    view_txt.write_bytes(b"previous view\n")
+
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode == 1
+    assert f"corrupt_transcribe_views: {view_json}:" in result.stderr
+    assert requests == []
+    assert view_json.read_bytes() == damaged and view_txt.read_bytes() == b"previous view\n"
+    if checkpoint:
+        assert state_path.read_bytes() == b"{}\n"
+    else:
+        assert not state_path.exists()
 
 
 @pytest.mark.parametrize("damaged", [
@@ -350,9 +443,12 @@ def test_transport_without_receipt_does_not_retry_or_advance(project, api):
     assert json.loads(state_path.read_bytes()) == {"a": intent_record("a")}
 
 
-@pytest.mark.parametrize("code", [401, 403, 404, 405])
+@pytest.mark.parametrize(("code", "payload"), [
+    (401, {}), (403, {}), (404, {"error_code": "route_not_found"}),
+    (404, b""), (404, b"<html>not found</html>"), (405, {}),
+], ids=["401", "403", "404-other-code", "404-empty", "404-non-json", "405"])
 @pytest.mark.parametrize("method", ["POST", "GET"])
-def test_global_http_error_stops_without_marking_episode_failed(project, api, code, method):
+def test_global_http_error_stops_without_marking_episode_failed(project, api, code, payload, method):
     state_path = write_episodes(project, episode("a"), episode("b", 2))
     base, replies, requests, _ = api
     expected_path = POST
@@ -360,7 +456,7 @@ def test_global_http_error_stops_without_marking_episode_failed(project, api, co
         expected_path = "/api/task/original"
         original = json.dumps({"a": task_record("a", "original")}).encode()
         state_path.write_bytes(original)
-    replies.append((code, {}))
+    replies.append((code, payload))
 
     result = subprocess.run(**cli(project, base, POLL_TIMEOUT="0"), capture_output=True, timeout=4)
 
@@ -373,6 +469,31 @@ def test_global_http_error_stops_without_marking_episode_failed(project, api, co
         assert_posts(requests, "a")
         assert json.loads(requests[0][-1]) == {"a": intent_record("a")}
         assert not state_path.exists()
+
+
+def test_task_id_not_found_marks_only_that_task_failed_and_continues(project, api):
+    state_path = write_episodes(project, episode("missing"), episode("healthy", 2), episode("pending", 3))
+    missing = task_record("missing", "gone")
+    healthy = task_record("healthy", "h", day=2)
+    state_path.write_text(json.dumps({"missing": missing, "healthy": healthy}), encoding="utf-8")
+    base, replies, requests, _ = api
+    replies.extend([(404, {"detail": "No such task", "error_code": "task_id_not_found"}),
+                    status("done"), accepted("p"), status("completed")])
+
+    result = subprocess.run(**cli(project, base, CONCURRENCY="2"), capture_output=True, timeout=4)
+
+    assert [(method, path) for method, path, *_ in requests] == [
+        ("GET", "/api/task/gone"), ("GET", "/api/task/h"), ("POST", POST), ("GET", "/api/task/p")]
+    assert_posts(requests, "pending")
+    failure = dict(missing, status="failed", error_code="task_id_not_found")
+    assert json.loads(requests[1][-1]) == {"missing": failure, "healthy": healthy}
+    assert json.loads(state_path.read_bytes()) == {
+        "missing": failure,
+        "healthy": dict(healthy, status="success", view_url=f"{base}/view/view-h"),
+        "pending": dict(task_record("pending", "p", day=3), status="success", view_url=f"{base}/view/view-p"),
+    }
+    assert result.returncode == 1 and "failed_eids=['missing']" in result.stdout
+    assert "transcribe_global_http_error" not in result.stderr
 
 
 def test_rejected_first_episode_does_not_block_next(project, api):
