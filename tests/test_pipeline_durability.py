@@ -99,6 +99,27 @@ def test_aggregate_rejects_empty_existing_json(project, published, args):
     assert [p.read_bytes() for p in published] == before
 
 
+@pytest.mark.parametrize("args", [(), ("--allow-shrink",)], ids=["default", "allow-shrink"])
+@pytest.mark.parametrize("invalid", [
+    [], {}, {"episodes": {}}, {"episodes": ""}, {"episodes": None},
+    {"episodes": [None]}, {"episodes": [{}]}, {"episodes": [{"vol": "1"}]},
+    {"episodes": [{"vol": True}]}, {"episodes": [{"vol": 1.0}]},
+    {"episodes": [{"vol": 0}]},
+])
+def test_aggregate_rejects_invalid_existing_episodes(project, published, args, invalid):
+    out_json, _ = published
+    out_json.write_bytes(json.dumps(invalid).encode())
+    before = [p.read_bytes() for p in published]
+    extract(project, 3)
+
+    rejected = run(project, "6_aggregate", *args)
+
+    assert rejected.returncode != 0, rejected.stdout
+    assert "invalid_existing_aggregate_episodes" in rejected.stderr
+    assert str(out_json) in rejected.stderr
+    assert [p.read_bytes() for p in published] == before
+
+
 @pytest.mark.parametrize("invalid, diagnostic", [
     (b"", "empty transcript"),
     (b" \n\t", "empty transcript"),
@@ -150,15 +171,14 @@ def test_fetch_preserves_normalized_transcript_until_forced(project, http_transc
     base, payloads, paths = http_transcript
     raw, refreshed = "误写：推荐。\n".encode(), "已校对。\n".encode()
     payloads.extend([raw, refreshed])
-    views(project, "VOL.1 旧标题")
-    target = project / "transcripts/001_旧标题.txt"
+    views(project, "VOL.1 节目")
+    target = project / "transcripts/001_节目.txt"
     assert run(project, "3_fetch_calibrated", VIEW_API_BASE=base).returncode == 0
     assert target.read_bytes() == raw
     assert run(project, "4_normalize_names", "--apply").returncode == 0
     normalized = "规范名：推荐。\n".encode()
     assert target.read_bytes() == normalized
 
-    views(project, "VOL.1 新标题")
     assert run(project, "3_fetch_calibrated", VIEW_API_BASE=base).returncode == 0
     assert run(project, "3_fetch_calibrated").returncode == 0
     without_base = run(project, "3_fetch_calibrated", "--force")
@@ -172,10 +192,11 @@ def test_fetch_preserves_normalized_transcript_until_forced(project, http_transc
     assert target.read_bytes() == refreshed
 
 
-def test_fetch_does_not_skip_after_unnumbered_episode_order_shifts(project, http_transcript):
+@pytest.mark.parametrize("title", ["补齐节目", "VOL.1 补齐节目"], ids=["unnumbered", "vol-1"])
+def test_fetch_does_not_skip_after_unnumbered_episode_order_shifts(project, http_transcript, title):
     base, payloads, paths = http_transcript
     late, early = "较晚的稿\n".encode(), "补齐的稿\n".encode()
-    payloads.extend([late, early, late])
+    payloads.extend([late, b" ", early, late])
     views(project, "较晚节目")
     initial = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
     assert initial.returncode == 0, initial.stderr
@@ -184,14 +205,23 @@ def test_fetch_does_not_skip_after_unnumbered_episode_order_shifts(project, http
 
     feed = project / "episodes/view_urls.json"
     rows = json.loads(feed.read_bytes())
-    rows.insert(0, {"title": "补齐节目", "view_url": "https://fixture.invalid/view/token-early"})
+    rows.insert(0, {"title": title, "view_url": "https://fixture.invalid/view/token-early"})
     feed.write_text(json.dumps(rows), encoding="utf-8")
+    rejected = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert rejected.returncode != 0 and "001_补齐节目.txt: code=200 len=1" in rejected.stderr
+    assert paths == ["/view/token-1?raw=calibrated", "/view/token-early?raw=calibrated"]
+    assert old.read_bytes() == late
+    assert list(old.parent.iterdir()) == [old]
+
     shifted = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
     assert shifted.returncode == 0, shifted.stderr
     assert paths == ["/view/token-1?raw=calibrated", "/view/token-early?raw=calibrated",
-                     "/view/token-1?raw=calibrated"]
-    assert old.read_bytes() == late
-    assert (old.parent / "001_补齐节目.txt").read_bytes() == early
+                     "/view/token-early?raw=calibrated", "/view/token-1?raw=calibrated"]
+    archived, = old.parent.glob(f".displaced-*/{old.name}")
+    assert archived.read_bytes() == late
+    target = old.parent / "001_补齐节目.txt"
+    assert list(old.parent.glob("001_*.txt")) == [target]
+    assert target.read_bytes() == early
     assert (old.parent / "002_较晚节目.txt").read_bytes() == late
 
     reused = run(project, "3_fetch_calibrated")
@@ -228,8 +258,8 @@ def test_fetch_repairs_invalid_local_transcript_without_duplicate(project, http_
     base, payloads, paths = http_transcript
     fresh = "有效新稿\n".encode()
     payloads.append(fresh)
-    views(project, "VOL.1 新标题")
-    target = project / "transcripts/001_旧标题.txt"
+    views(project, "VOL.1 节目")
+    target = project / "transcripts/001_节目.txt"
     target.write_bytes(invalid)
     result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
     assert result.returncode == 0, result.stderr

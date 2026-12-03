@@ -8,15 +8,18 @@
 view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSCRIBE_API_BASE）。
 
 用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py [--force]
-默认保留已存在的有效转录稿；--force 才刷新有效稿。
+默认保留标题匹配的有效转录稿；--force 才刷新有效稿。
+同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录，不参与下游按编号匹配。
 """
 import argparse
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import _common as C
 
@@ -73,31 +76,37 @@ def main():
     for num, row in by_vol.items():
         title = row.get("title", "")
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
-        # 无 VOL 的序号会随列表补齐而漂移，不能据前缀复用其他节目的稿。
-        if VOL_RE.search(title or ""):
-            matches = list(OUT_DIR.glob(f"{num:03d}_*.txt"))
-            if len(matches) > 1:
-                raise SystemExit(f"[fatal] multiple transcripts for {num:03d}")
-            if matches:
-                fpath = matches[0]
+        # 无 VOL 的序号会漂移；编号相同不能证明是同一期。
+        displaced = sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
+        reuse = False
         if fpath.exists() and not args.force:
             try:
                 local = fpath.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 pass  # 无效旧稿只有在拿到有效新稿后才替换。
             else:
-                if local.strip():
-                    skipped += 1
-                    continue
-        if not API_BASE:
-            raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
-        view_url = row.get("view_url", "")
-        if not view_url:
-            raise SystemExit(f"[fatal] {fpath.name}: no view_url")
-        code, text = fetch_calibrated(token_from_url(view_url))
-        if code != 200 or not text.strip():
-            raise SystemExit(f"[fatal] {fpath.name}: code={code} len={len(text)}")
-        C.atomic_write_text(fpath, text)
+                reuse = bool(local.strip())
+
+        if not reuse:
+            if not API_BASE:
+                raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
+            view_url = row.get("view_url", "")
+            if not view_url:
+                raise SystemExit(f"[fatal] {fpath.name}: no view_url")
+            code, text = fetch_calibrated(token_from_url(view_url))
+            if code != 200 or not text.strip():
+                raise SystemExit(f"[fatal] {fpath.name}: code={code} len={len(text)}")
+            C.atomic_write_text(fpath, text)
+
+        if displaced:
+            # 步骤 5/6 按编号查稿：保留错名旧稿字节，但不留在活动文件集合。
+            archive = Path(tempfile.mkdtemp(prefix=".displaced-", dir=OUT_DIR))
+            for path in displaced:
+                path.rename(archive / path.name)
+            print(f"[archive] vol={num:03d} files={len(displaced)} -> {archive}")
+        if reuse:
+            skipped += 1
+            continue
         saved += 1
         if saved % 20 == 0:
             print(f"  saved {saved}/{len(rows)} ... {fpath.name}")

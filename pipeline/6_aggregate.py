@@ -157,6 +157,11 @@ def main():
             previous = json.loads(out_json.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise SystemExit(f"[fatal] corrupt_existing_aggregate_json: {out_json}: {exc}") from exc
+        if not (isinstance(previous, dict) and isinstance(previous.get("episodes"), list)) or any(
+            not isinstance(ep, dict) or type(ep.get("vol")) is not int or ep["vol"] < 1
+            for ep in previous["episodes"]
+        ):
+            raise SystemExit(f"[fatal] invalid_existing_aggregate_episodes: {out_json}")
         old_vols = {ep["vol"] for ep in previous["episodes"]}
         lost = sorted(old_vols - {ep["vol"] for ep in episodes})
         if lost and "--allow-shrink" not in sys.argv:
