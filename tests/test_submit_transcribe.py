@@ -163,7 +163,7 @@ def test_views_are_published_by_atomic_replacement(project, monkeypatch):
     monkeypatch.setattr(os, "replace", observe)
     for suffix in ("json", "txt"):
         (data / "episodes" / f"view_urls.{suffix}").write_bytes(b"previous")
-    step["write_outputs"]({})
+    step["write_outputs"]({}, {})
     assert published == {"view_urls.json": b"[]", "view_urls.txt": b""}
 
 
@@ -247,6 +247,75 @@ def test_partial_checkpoint_merges_view_only_and_state_only_successes(project, a
     assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/t")]
     assert before_poll == [(json.dumps([old, known], ensure_ascii=False, indent=2).encode(),
                             "https://fixture/view/o\t节目 old\nhttps://fixture/view/k\t节目 known\n".encode())]
+
+
+@pytest.mark.parametrize(("checkpoint", "legacy"), [
+    ("inflight", False), ("inflight", True), ("submitting", False), ("failed", False),
+], ids=["inflight-with-eid", "inflight-legacy", "submitting", "failed"])
+def test_existing_link_remains_until_same_episode_succeeds(project, api, checkpoint, legacy):
+    _, data = project
+    base, replies, requests, _ = api
+    state_path = write_episodes(project, episode("a"))
+    task = task_record("a", "new")
+    initial = task if checkpoint == "inflight" else dict(intent_record("a"), status=checkpoint)
+    state_path.write_text(json.dumps({"a": initial}), encoding="utf-8")
+    old = dict(task_record("a", "old"), status="success", view_url="https://fixture/view/old")
+    row = dict(old)
+    if legacy:
+        del row["eid"]
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    view_json.write_text(json.dumps([row]), encoding="utf-8")
+    view_txt.write_text(f"{old['view_url']}\t{old['title']}\n", encoding="utf-8")
+    observed = []
+
+    def reply_with_views(reply):
+        def respond():
+            observed.append((view_json.read_bytes(), view_txt.read_bytes()))
+            return reply
+        return respond
+
+    replies.extend(map(reply_with_views, [status("running") if checkpoint == "inflight" else accepted("new"),
+                                         status("completed")]))
+    args = ("--retry-unknown",) if checkpoint == "submitting" else ()
+    result = subprocess.run(**cli(project, base, *args), capture_output=True, timeout=4)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    if checkpoint != "inflight":
+        assert_posts(requests, "a")
+    assert [(method, path) for method, path, *_ in requests] == [
+        ("GET", "/api/task/new") if checkpoint == "inflight" else ("POST", POST),
+        ("GET", "/api/task/new"),
+    ]
+    assert json.loads(requests[-1][-1]) == {"a": task}
+    assert [(json.loads(js), txt) for js, txt in observed] == [
+        ([old], f"{old['view_url']}\t{old['title']}\n".encode())] * 2
+    new = dict(task, status="success", view_url=f"{base}/view/view-new")
+    assert json.loads(state_path.read_bytes()) == {"a": new}
+    assert json.loads(view_json.read_bytes()) == [new]
+    assert view_txt.read_bytes() == f"{new['view_url']}\t{new['title']}\n".encode()
+
+
+@pytest.mark.parametrize(("damaged", "key"), [
+    (b'[{"eid":"a","view_url":"https://first","view_url":"https://second"}]', "view_url"),
+    (b'[{"eid":"a","view_url":"https://first","metadata":{"key":1,"key":2}}]', "key"),
+], ids=["duplicate-row-field", "duplicate-nested-field"])
+def test_duplicate_view_keys_preserve_state_and_views(project, api, damaged, key):
+    _, data = project
+    base, _, requests, _ = api
+    state_path = write_episodes(project, episode("a"))
+    original = b"{}\n"
+    state_path.write_bytes(original)
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    view_json.write_bytes(damaged)
+    view_txt.write_bytes(b"previous view\n")
+
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode == 1
+    assert f"corrupt_transcribe_views: {view_json}: duplicate_json_key_in_views: key={key!r}" in result.stderr
+    assert requests == []
+    assert state_path.read_bytes() == original
+    assert view_json.read_bytes() == damaged and view_txt.read_bytes() == b"previous view\n"
 
 
 @pytest.mark.parametrize("checkpoint", [False, True], ids=["no-checkpoint", "with-checkpoint"])
@@ -535,6 +604,62 @@ def test_persistent_backpressure_exits_with_episode_unadvanced(project, api):
 
     assert_posts(requests, "a", "a", "a")
     assert not state_path.exists()
+    assert result.returncode == 1
+    assert "eid=a consecutive=3/3" in result.stdout and "failed_eids=[]" in result.stdout
+
+
+def test_saturated_pending_submit_waits_for_healthy_task_and_refills(project, api):
+    _, data = project
+    state_path = write_episodes(project, episode("a"), episode("b", 2))
+    base, replies, requests, _ = api
+    busy = (503, {})
+    replies.extend([accepted("a"), busy, status("running"), busy, status("running"), busy,
+                    status("running"), status("completed"), accepted("b"), status("done")])
+
+    result = subprocess.run(**cli(project, base, CONCURRENCY="2"), capture_output=True, timeout=4)
+
+    assert [(method, path) for method, path, *_ in requests] == [
+        ("POST", POST), ("POST", POST), ("GET", "/api/task/a"), ("POST", POST),
+        ("GET", "/api/task/a"), ("POST", POST), ("GET", "/api/task/a"), ("GET", "/api/task/a"),
+        ("POST", POST), ("GET", "/api/task/b"),
+    ]
+    assert_posts(requests, "a", "b", "b", "b", "b")
+    a, b = task_record("a", "a"), task_record("b", "b", day=2)
+    for n in (2, 4, 6, 7):
+        assert json.loads(requests[n][-1]) == {"a": a}
+    a = dict(a, status="success", view_url=f"{base}/view/view-a")
+    assert json.loads(requests[8][-1]) == {"a": a, "b": intent_record("b", day=2)}
+    assert json.loads(requests[9][-1]) == {"a": a, "b": b}
+    b = dict(b, status="success", view_url=f"{base}/view/view-b")
+    assert json.loads(state_path.read_bytes()) == {"a": a, "b": b}
+    assert json.loads((data / "episodes" / "view_urls.json").read_bytes()) == [a, b]
+    assert (data / "episodes" / "view_urls.txt").read_bytes() == (
+        f"{a['view_url']}\t{a['title']}\n{b['view_url']}\t{b['title']}\n".encode())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_saturated_retry_polls_later_healthy_task_then_exits_bounded(project, api):
+    a, b = task_record("a", "a"), task_record("b", "b", day=2)
+    state_path = write_episodes(project, episode("a"), episode("b", 2))
+    state_path.write_text(json.dumps({"a": a, "b": b}), encoding="utf-8")
+    base, replies, requests, _ = api
+    failed, busy = status("failed"), (200, {"code": 503})
+    replies.extend([failed, busy, status("running")] * 3
+                   + [failed, status("done")] + [failed, busy] * 3)
+
+    result = subprocess.run(**cli(project, base, CONCURRENCY="2"), capture_output=True, timeout=4)
+
+    get_a, get_b, post = ("GET", "/api/task/a"), ("GET", "/api/task/b"), ("POST", POST)
+    assert [(method, path) for method, path, *_ in requests] == (
+        [get_a, post, get_b] * 3 + [get_a, get_b] + [get_a, post] * 3)
+    assert_posts(requests, *(["a"] * 6))
+    assert json.loads(requests[12][-1]) == {
+        "a": intent_record("a", attempts=2),
+        "b": dict(b, status="success", view_url=f"{base}/view/view-b"),
+    }
+    assert json.loads(state_path.read_bytes()) == {
+        "a": a, "b": dict(b, status="success", view_url=f"{base}/view/view-b"),
+    }
     assert result.returncode == 1
     assert "eid=a consecutive=3/3" in result.stdout and "failed_eids=[]" in result.stdout
 

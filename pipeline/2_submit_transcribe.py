@@ -87,22 +87,28 @@ def api_status(task_id):
         return "poll_err"
 
 
-def load_state():
+def read_strict_json(path, kind):
+    error = f"[fatal] corrupt_transcribe_{kind}: {path}"
+
     def reject_duplicate_keys(pairs):
         obj = {}
         for key, value in pairs:
             if key in obj:
-                raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: "
-                                 f"duplicate_json_key_in_state: key={key!r}")
+                raise SystemExit(f"{error}: duplicate_json_key_in_{kind}: key={key!r}")
             obj[key] = value
         return obj
 
     try:
-        state = json.loads(STATE.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise SystemExit(f"{error}: {e}") from e
+
+
+def load_state():
+    try:
+        state = read_strict_json(STATE, "state")
     except FileNotFoundError:
         return None
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: {e}") from e
     if not isinstance(state, dict):
         raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: expected an object")
     for eid, record in state.items():
@@ -123,11 +129,9 @@ def load_state():
 
 def merge_existing_views(state, episodes):
     try:
-        rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
+        rows = read_strict_json(VIEW_JSON, "views")
     except FileNotFoundError:
-        return
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        raise SystemExit(f"[fatal] corrupt_transcribe_views: {VIEW_JSON}: {e}") from e
+        return {}
     error = f"[fatal] corrupt_transcribe_views: {VIEW_JSON}"
     if not isinstance(rows, list):
         raise SystemExit(f"{error}: expected an array")
@@ -150,6 +154,7 @@ def merge_existing_views(state, episodes):
     episode_by_metadata = {metadata(ep): ep["eid"] for ep in episodes}
     episode_counts = Counter(map(metadata, episodes))
     view_counts = Counter(map(metadata, rows))
+    existing_views = {}
     for row in rows:
         eid = row.get("eid")
         if eid is None:
@@ -158,7 +163,9 @@ def merge_existing_views(state, episodes):
                 eid = episode_by_metadata[key]
             if eid is None or eid in explicit_eids:
                 eid = f"legacy-view:{row['view_url']}"
-        state.setdefault(eid, dict(row, eid=eid, status="success"))
+        view = existing_views.setdefault(eid, dict(row, eid=eid, status="success"))
+        state.setdefault(eid, view)
+    return existing_views
 
 
 def save_state(state):
@@ -187,9 +194,12 @@ def submit(ep):
     raise RuntimeError(f"unexpected transcribe response: http={code} biz={biz}")
 
 
-def write_outputs(state):
-    ok = [v for v in state.values() if v.get("status") == "success"]
-    ok.sort(key=lambda x: x.get("pubDate", ""))
+def write_outputs(state, existing_views):
+    # 检查点跟踪新任务；旧链接在收到新 success 前仍是已发布的结果。
+    views = {eid: record for eid, record in state.items() if record["status"] == "success"}
+    for eid, view in existing_views.items():
+        views.setdefault(eid, view)
+    ok = sorted(views.values(), key=lambda x: x.get("pubDate", ""))
     C.atomic_write_text(VIEW_JSON, json.dumps(ok, ensure_ascii=False, indent=2))
     C.atomic_write_text(VIEW_TXT, "".join(f"{v['view_url']}\t{v.get('title','')}\n" for v in ok))
 
@@ -209,9 +219,9 @@ def main():
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
-    merge_existing_views(state, eps)
+    existing_views = merge_existing_views(state, eps)
     if loaded_state is not None:
-        write_outputs(state)
+        write_outputs(state, existing_views)
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
     if not retry_unknown:
         require_submit_confirmation(unknown)
@@ -271,7 +281,10 @@ def main():
         return outcome
 
     while inflight or pi < len(pending):
-        paused = False
+        waiting_for_slot = backpressure >= MAX_BACKPRESSURE
+        paused = waiting_for_slot
+        polling = False
+        occupied = len(inflight) + len(timed_out)
         for eid, info in list(inflight.items()):
             record = state[eid]
             st = api_status(record["task_id"])
@@ -285,11 +298,10 @@ def main():
                         continue
                     outcome = start(episodes[eid], info["attempts"] + 1)
                     if outcome == "accepted":
+                        polling = True
                         continue
                     if outcome == "backpressure":
                         paused = True
-                        if backpressure >= MAX_BACKPRESSURE:
-                            break
                         continue
                     # 不用拒绝响应覆盖仍可恢复的任务；仅在本轮重试耗尽时持久化失败。
                     info["attempts"] += 1
@@ -301,19 +313,26 @@ def main():
                     # 本地停止轮询，远端可能仍占用并发额度；下次从原任务续跑。
                     timed_out.append(eid)
                     del inflight[eid]
+                else:
+                    polling = True
                 continue
             del inflight[eid]
             save_state(state)
             if record["status"] == "success":
-                write_outputs(state)
+                write_outputs(state, existing_views)
             print(f"[{record['status']}] eid={eid} (inflight={len(inflight)})")
 
+        # 达到容量上限后先轮询；释放槽位或不再有可轮询任务时恢复有界提交。
+        if len(inflight) + len(timed_out) < occupied or (waiting_for_slot and not polling):
+            backpressure = 0
+            if waiting_for_slot:
+                paused = False
         while not paused and pi < len(pending) and len(inflight) + len(timed_out) < CONCURRENCY:
             outcome = start(pending[pi], 1)
             if outcome == "backpressure":
                 break
             pi += 1
-        if backpressure >= MAX_BACKPRESSURE:
+        if backpressure >= MAX_BACKPRESSURE and not polling:
             break
         if timed_out and not inflight and len(timed_out) >= CONCURRENCY:
             break
