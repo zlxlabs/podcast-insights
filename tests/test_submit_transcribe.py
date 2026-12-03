@@ -67,6 +67,12 @@ def cli(project, base=None, *args, **settings):
             "env": {**env, **settings}, "text": True}
 
 
+def fetch_cli(project, base, *args):
+    root, _ = project
+    return dict(args=[sys.executable, "pipeline/3_fetch_calibrated.py", *args], cwd=root,
+                env={"PODCAST": "stub", "VIEW_API_BASE": base}, capture_output=True, text=True, timeout=4)
+
+
 @pytest.fixture
 def api(project):
     _, data = project
@@ -597,7 +603,8 @@ def test_success_updates_its_url_without_removing_same_episode_history(project, 
     assert state_path.read_bytes() == final_state
 
 
-def test_missing_checkpoint_refuses_to_recover_one_of_multiple_explicit_urls(project, api):
+@pytest.mark.parametrize("checkpoint", ["missing", "empty", "unrelated"])
+def test_missing_checkpoint_refuses_to_recover_one_of_multiple_explicit_urls(project, api, checkpoint):
     _, data = project
     base, replies, requests, _ = api
     ep = episode("a")
@@ -624,21 +631,32 @@ def test_missing_checkpoint_refuses_to_recover_one_of_multiple_explicit_urls(pro
     assert resumed.returncode == 0, resumed.stderr
     assert requests == [] and state_path.read_bytes() == state_bytes
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
-    state_path.unlink()
+    if checkpoint == "missing":
+        state_path.unlink()
+        original = None
+    else:
+        partial = {} if checkpoint == "empty" else {"other": dict(intent_record("other"), status="failed")}
+        original = json.dumps(partial, indent=4).encode() + b"\n"
+        state_path.write_bytes(original)
     write_episodes(project, ep, episode("pending", 2))
 
     failed = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
 
     assert failed.returncode == 1
     assert "ambiguous_transcribe_view_recovery: eid='a' has multiple view URLs" in failed.stderr
-    assert "submit_state.json is missing" in failed.stderr
-    assert requests == [] and not state_path.exists()
+    diagnostic = "is missing" if checkpoint == "missing" else "has no record for that eid"
+    assert f"submit_state.json {diagnostic}" in failed.stderr and "Traceback" not in failed.stderr
+    assert requests == []
+    if original is None:
+        assert not state_path.exists()
+    else:
+        assert state_path.read_bytes() == original
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
 
 
 @pytest.mark.parametrize("consumer_checkpoint", ["current", "missing", "no-url", "unlisted-url"])
 def test_fetch_uses_current_success_without_overwriting_from_same_episode_history(project, api, consumer_checkpoint):
-    root, data = project
+    _, data = project
     base, replies, requests, _ = api
     ep = dict(episode("a"), title="节目｜VOL.236")
     state_path = write_episodes(project, ep)
@@ -665,9 +683,7 @@ def test_fetch_uses_current_success_without_overwriting_from_same_episode_histor
     elif consumer_checkpoint == "unlisted-url":
         state_path.write_text(json.dumps({"a": dict(current, view_url=f"{base}/view/unlisted")}), encoding="utf-8")
 
-    fetched = subprocess.run([sys.executable, "pipeline/3_fetch_calibrated.py"], cwd=root,
-                             env={"PODCAST": "stub", "VIEW_API_BASE": base},
-                             capture_output=True, text=True, timeout=4)
+    fetched = subprocess.run(**fetch_cli(project, base))
 
     transcripts = data / "transcripts"
     expected_paths = ["/api/task/current"]
@@ -679,25 +695,78 @@ def test_fetch_uses_current_success_without_overwriting_from_same_episode_histor
         }
         expected_paths.append("/view/view-current?raw=calibrated")
     else:
-        assert fetched.returncode != 0 and "vol_num conflict: 236" in fetched.stderr
+        error = ("stale_views_missing_success_url: eid='a'" if consumer_checkpoint == "unlisted-url"
+                 else "vol_num conflict: 236")
+        assert fetched.returncode == 1 and error in fetched.stderr
         assert list(transcripts.iterdir()) == []
     assert [(method, path) for method, path, *_ in requests] == [("GET", path) for path in expected_paths]
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
 
 
-@pytest.mark.parametrize("legacy_unlisted", [False, True], ids=["first-migration", "legacy-unlisted"])
-def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(project, api, legacy_unlisted):
-    root, data = project
+def test_fetch_refuses_single_stale_link_when_success_checkpoint_is_ahead(project, api):
+    _, data = project
     base, replies, requests, _ = api
     ep = dict(episode("a"), title="节目｜VOL.236")
     state_path = write_episodes(project, ep)
     old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
     state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
     view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
+    assert produced.returncode == 0, produced.stderr
+    old_projection = view_json.read_bytes(), view_txt.read_bytes()
+    assert json.loads(old_projection[0]) == [old]
+    assert old_projection[1] == f"{old['view_url']}\t{old['title']}\n".encode()
+
+    old_body = "现有校对稿\n".encode()
+    replies.append((200, old_body))
+    fetched_old = subprocess.run(**fetch_cli(project, base))
+    assert fetched_old.returncode == 0, fetched_old.stderr
+    transcript = data / "transcripts" / "236_节目.txt"
+    meta = transcript.with_name(".transcript_meta.json")
+    assert transcript.read_bytes() == old_body
+    original_meta = meta.read_bytes()
+
+    task = dict(task_record("a", "current"), title=ep["title"])
+    state_path.write_text(json.dumps({"a": task}), encoding="utf-8")
+    replies.append(status("done"))
+    produced = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+    assert produced.returncode == 0, produced.stderr
+    checkpoint = state_path.read_bytes()
+    current = dict(task, status="success", view_url=f"{base}/view/view-current")
+    assert json.loads(checkpoint) == {"a": current}
+    assert json.loads(view_json.read_bytes()) == [old, current]
+    # 模拟步骤 2 在新检查点落盘后、旧清单被替换前退出。
+    view_json.write_bytes(old_projection[0])
+    view_txt.write_bytes(old_projection[1])
+    replies.append((200, "不应下载的旧稿\n".encode()))
+
+    failed = subprocess.run(**fetch_cli(project, base, "--force"))
+
+    assert failed.returncode == 1 and "stale_views_missing_success_url: eid='a'" in failed.stderr
+    assert "Traceback" not in failed.stderr
+    assert [(method, path) for method, path, *_ in requests] == [
+        ("GET", "/view/view-old?raw=calibrated"), ("GET", "/api/task/current"),
+    ]
+    assert state_path.read_bytes() == checkpoint
+    assert (view_json.read_bytes(), view_txt.read_bytes()) == old_projection
+    assert transcript.read_bytes() == old_body and meta.read_bytes() == original_meta
+    assert set(transcript.parent.iterdir()) == {transcript, meta}
+
+
+@pytest.mark.parametrize(("title", "filename"), [("节目｜VOL.236", "236_节目.txt"), ("节目", "001_节目.txt")],
+                         ids=["vol-title", "unnumbered-title"])
+@pytest.mark.parametrize("legacy_unlisted", [False, True], ids=["first-migration", "legacy-unlisted"])
+def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(project, api, legacy_unlisted, title, filename):
+    _, data = project
+    base, replies, requests, _ = api
+    ep = dict(episode("a"), title=title)
+    state_path = write_episodes(project, ep)
+    old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
+    state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
     transcripts = data / "transcripts"
-    transcript, meta = transcripts / "236_节目.txt", transcripts / ".transcript_meta.json"
-    fetch = dict(args=[sys.executable, "pipeline/3_fetch_calibrated.py"], cwd=root,
-                 env={"PODCAST": "stub", "VIEW_API_BASE": base}, capture_output=True, text=True, timeout=4)
+    transcript, meta = transcripts / filename, transcripts / ".transcript_meta.json"
+    fetch = fetch_cli(project, base)
     submitted = subprocess.run(**cli(project), capture_output=True, timeout=4)
     assert submitted.returncode == 0, submitted.stderr
     old_projection = view_json.read_bytes()
@@ -732,6 +801,7 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(proje
     fetched_current = subprocess.run(**fetch)
     assert fetched_current.returncode == 0, fetched_current.stderr
     assert transcript.read_bytes() == current_body
+    assert set(transcripts.glob("*.txt")) == {transcript}
     current_source = {key: current[key] for key in ("eid", "title", "view_url")}
     assert json.loads(meta.read_bytes()) == {transcript.name: current_source}
 
@@ -741,6 +811,38 @@ def test_fetch_does_not_assign_ambiguous_legacy_transcript_to_current_link(proje
         ("GET", "/view/view-old?raw=calibrated"), ("GET", "/api/task/current"),
         ("GET", "/view/view-current?raw=calibrated"),
     ]
+
+
+@pytest.mark.parametrize("damaged", [b"[]", b'{"a":"bad"}', b'{"a":{"status":7}}',
+                                     b'{"a":{"status":"success","view_url":null}}', b"{", b"\xff"],
+                         ids=["top-level-array", "record-string", "status-number", "url-null",
+                              "invalid-json", "invalid-utf8"])
+def test_fetch_rejects_invalid_submit_state_before_touching_outputs(project, api, damaged):
+    _, data = project
+    base, replies, requests, _ = api
+    ep = dict(episode("a"), title="节目｜VOL.236")
+    state_path = write_episodes(project, ep)
+    old = dict(task_record("a", "old"), title=ep["title"], status="success", view_url=f"{base}/view/view-old")
+    state_path.write_text(json.dumps({"a": old}), encoding="utf-8")
+    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
+    assert produced.returncode == 0, produced.stderr
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    projection = view_json.read_bytes(), view_txt.read_bytes()
+    assert json.loads(projection[0]) == [old]
+    assert projection[1] == f"{old['view_url']}\t{old['title']}\n".encode()
+    transcript = data / "transcripts" / "236_节目.txt"
+    original = "保留现有稿件\n".encode()
+    transcript.write_bytes(original)
+    state_path.write_bytes(damaged)
+    replies.append((200, "不应下载的稿件\n".encode()))
+
+    failed = subprocess.run(**fetch_cli(project, base, "--force"))
+
+    assert failed.returncode == 1 and failed.stderr.strip() == f"[fatal] invalid_submit_state: {state_path}"
+    assert requests == []
+    assert state_path.read_bytes() == damaged
+    assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
+    assert transcript.read_bytes() == original and set(transcript.parent.iterdir()) == {transcript}
 
 
 @pytest.mark.parametrize(("damaged", "key"), [
@@ -1033,8 +1135,8 @@ def test_global_http_error_stops_without_marking_episode_failed(project, api, co
     pytest.param("POST", {"code": 202, "data": {"view_token": "view"}}, "data.task_id", id="post-no-task-id"),
     pytest.param("POST", {"code": 202, "data": {"task_id": 42, "view_token": "view"}}, "data.task_id",
                  id="post-invalid-task-id"),
-    pytest.param("POST", {"code": 202, "data": {"task_id": "  ", "view_token": "view"}}, "data.task_id",
-                 id="post-blank-task-id"),
+    pytest.param("POST", {"code": 202, "data": {"task_id": "", "view_token": "view"}}, "data.task_id",
+                 id="post-empty-task-id"),
     pytest.param("POST", {"code": 202, "data": {"task_id": "task"}}, "data.view_token", id="post-no-view-token"),
     pytest.param("GET", b"not JSON", "expected valid JSON", id="get-invalid-json"),
     pytest.param("GET", [], "expected a JSON object", id="get-not-object"),
@@ -1081,6 +1183,78 @@ def test_malformed_success_response_preserves_checkpoint_and_outputs(project, ap
     else:
         assert_posts(requests, "a")
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("task_id", "bad id"), ("task_id", "  "), ("view_token", "x\nbad"), ("task_id", "a\rb"),
+    ("view_token", "a\tb"), ("view_token", "a\u2003b"), ("view_token", "a\x7fb"), ("task_id", "a\x00b"),
+    ("task_id", "a/b"), ("view_token", "a?b"), ("view_token", "a#b"), ("task_id", "a%2Fb"),
+    ("view_token", "a\\b"), ("task_id", ".."),
+], ids=["space", "blank", "lf", "cr", "tab", "unicode-space", "del", "nul",
+        "slash", "query", "fragment", "percent", "backslash", "dot-segment"])
+@pytest.mark.parametrize("source", ["post", "get", "checkpoint"])
+def test_unsafe_identifiers_do_not_change_original_checkpoint_or_views(project, api, source, field, value):
+    _, data = project
+    base, replies, requests, _ = api
+    previous = dict(task_record("previous", "old"), status="success", view_url=f"{base}/view/view-old")
+    state_path = write_episodes(project, episode("previous"))
+    state = {"previous": previous}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
+    assert produced.returncode == 0, produced.stderr
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    original_view = view_json.read_bytes() + b"\n"
+    assert json.loads(original_view) == [previous]
+    assert view_txt.read_bytes() == f"{previous['view_url']}\t{previous['title']}\n".encode()
+    view_json.write_bytes(original_view)
+    view_txt.unlink()  # 步骤 2 会先修复投影；非法回执不能把修复留在盘上。
+
+    write_episodes(project, episode("previous"), episode("a"), episode("b", 2))
+    task = task_record("a", "original")
+    if source == "post":
+        state["a"] = dict(intent_record("a"), status="failed")
+        _, payload = accepted("new")
+        payload["data"][field] = value
+        replies.extend([(200, payload), status("done")])
+        expected = [("POST", POST)]
+    elif source == "get":
+        state["a"] = task
+        replies.append((200, {"data": {"status": "done", field: value}}))
+        expected = [("GET", "/api/task/original")]
+    else:
+        state["a"] = dict(task, **{field: value})
+        expected = []
+    original_state = json.dumps(state, indent=4).encode() + b"\n"
+    state_path.write_bytes(original_state)
+
+    result = subprocess.run(**cli(project, base, POLL_TIMEOUT="0"), capture_output=True, timeout=4)
+
+    assert result.returncode == 1 and "invalid_transcribe_response:" in result.stderr
+    assert f"data.{field}" in result.stderr and "Traceback" not in result.stderr
+    assert [(method, path) for method, path, *_ in requests] == expected
+    if source == "post":
+        assert_posts(requests, "a")
+        assert json.loads(requests[0][-1]) == {**state, "a": intent_record("a")}
+    elif source == "get":
+        assert requests[0][-1] == original_state
+    assert state_path.read_bytes() == original_state
+    assert view_json.read_bytes() == original_view and not view_txt.exists()
+
+
+def test_unsafe_post_identifier_does_not_create_checkpoint_or_views(project, api):
+    _, data = project
+    base, replies, requests, _ = api
+    state_path = write_episodes(project, episode("a"))
+    replies.append(accepted("bad id"))
+
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode == 1 and "invalid_transcribe_response: POST /api/transcribe:" in result.stderr
+    assert "data.task_id" in result.stderr and "Traceback" not in result.stderr
+    assert_posts(requests, "a")
+    assert len(requests) == 1 and json.loads(requests[0][-1]) == {"a": intent_record("a")}
+    assert not state_path.exists()
+    assert not any((data / "episodes").glob("view_urls.*"))
 
 
 def test_task_id_not_found_marks_only_that_task_failed_and_continues(project, api):

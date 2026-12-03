@@ -17,6 +17,7 @@
 import argparse
 import json
 import os
+import re
 import time
 import urllib.request
 import urllib.error
@@ -52,6 +53,19 @@ TASK_ID_NOT_FOUND = object()  # 区分 HTTP 错误码和正常响应中的 statu
 GLOBAL_HTTP_ERRORS = {401, 403, 404, 405}
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 SINGLE_LINE_TITLE = str.maketrans("\r\n\t\u2028\u2029", "     ")
+# RFC 3986 单个路径段中的 ASCII 字符，不允许百分号转义。
+PATH_IDENTIFIER = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+")
+
+
+class UnsafeTranscribeIdentifier(SystemExit):
+    """收到不能放入 URL 路径段的标识，不能提交本次回执。"""
+
+
+def validate_identifier(value, field, error):
+    if not isinstance(value, str) or not value:
+        raise SystemExit(f"{error}: expected a non-empty data.{field} string")
+    if not PATH_IDENTIFIER.fullmatch(value) or value in (".", ".."):
+        raise UnsafeTranscribeIdentifier(f"{error}: unsafe data.{field} path segment")
 
 
 def is_http_url(url):
@@ -118,6 +132,9 @@ def api_status(task_id):
     status = data.get("status")
     if not isinstance(status, str) or not status.strip():
         raise SystemExit(f"{error}: expected a non-empty data.status string")
+    for field in ("task_id", "view_token"):
+        if field in data:
+            validate_identifier(data[field], field, error)
     return status
 
 
@@ -158,6 +175,10 @@ def load_state():
                 type(record.get("attempts")) is int and record["attempts"] > 0)
         if not valid:
             raise SystemExit(f"[fatal] corrupt_transcribe_state: {STATE}: invalid record eid={eid!r}")
+        if status == "inflight":
+            error = f"[fatal] invalid_transcribe_response: {STATE}: eid={eid!r}"
+            for field in ("task_id", "view_token"):
+                validate_identifier(record[field], field, error)
     return state
 
 
@@ -231,7 +252,7 @@ def recover_view_eids(rows, episodes, explicit_eids, *fields, single_line_titles
         yield dict(row, eid=eid, status="success")
 
 
-def merge_existing_views(episodes, *, state_missing):
+def merge_existing_views(episodes, state):
     try:
         rows = read_strict_json(VIEW_JSON, "views")
     except FileNotFoundError:
@@ -253,9 +274,10 @@ def merge_existing_views(episodes, *, state_missing):
         first = by_url.get(url, {})
         merged = {**row, **first}
         if eid and not eid.startswith("legacy-view:"):
-            if explicit_urls.setdefault(eid, url) != url and state_missing:
+            if explicit_urls.setdefault(eid, url) != url and (state is None or eid not in state):
+                reason = f"{STATE} is missing" if state is None else f"{STATE} has no record for that eid"
                 raise SystemExit(f"[fatal] ambiguous_transcribe_view_recovery: eid={eid!r} has multiple "
-                                 f"view URLs in {VIEW_JSON}, but {STATE} is missing")
+                                 f"view URLs in {VIEW_JSON}, but {reason}")
             if not first.get("eid") or first["eid"].startswith("legacy-view:"):
                 merged["eid"] = eid
         by_url[url] = merged
@@ -299,8 +321,7 @@ def submit(ep):
         raise SystemExit(f"{error}: expected a data object")
     task_id, view_token = data.get("task_id"), data.get("view_token")
     for field, value in (("task_id", task_id), ("view_token", view_token)):
-        if not isinstance(value, str) or not value.strip():
-            raise SystemExit(f"{error}: expected a non-empty data.{field} string")
+        validate_identifier(value, field, error)
     return "accepted", (task_id, view_token)
 
 
@@ -336,11 +357,21 @@ def main():
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
-    existing_views, needs_rewrite = merge_existing_views(eps, state_missing=loaded_state is None)
+    existing_views, needs_rewrite = merge_existing_views(eps, loaded_state)
     for view in existing_views.values():
         state.setdefault(view["eid"], view)
+    startup_views = {}
     if loaded_state is not None or needs_rewrite or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
+        startup_views = {path: path.read_bytes() if path.exists() else None for path in (VIEW_JSON, VIEW_TXT)}
         write_outputs(state, existing_views)
+
+    def restore_startup_views():
+        for path, original in startup_views.items():
+            if original is None:
+                path.unlink()
+            elif path.read_bytes() != original:
+                C.atomic_write_text(path, original.decode("utf-8"))
+
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
     if not retry_unknown:
         require_submit_confirmation(unknown)
@@ -367,12 +398,21 @@ def main():
         nonlocal backpressure
         eid = ep["eid"]
         previous = state.get(eid)
-        had_state = STATE.exists()
+        before_submit = STATE.read_bytes() if STATE.exists() else None
         record = {"status": "submitting", "attempts": attempts, "title": ep.get("title", ""),
                   "pubDate": ep.get("pubDate", ""), "eid": eid}
         state[eid] = record
         save_state(state)
-        outcome, task = submit(ep)
+        try:
+            outcome, task = submit(ep)
+        except UnsafeTranscribeIdentifier as e:
+            # 保留 POST 发出前的崩溃保护，但收到不安全标识后恢复原检查点字节。
+            if before_submit is None:
+                STATE.unlink()
+            else:
+                C.atomic_write_text(STATE, before_submit.decode("utf-8"))
+            restore_startup_views()
+            raise SystemExit(f"{e}; verify remote acceptance before resubmitting") from e
         if outcome == "accepted":
             tid, vt = task
             record.update(status="inflight", task_id=tid, view_token=vt)
@@ -388,7 +428,7 @@ def main():
                 del state[eid]
             else:
                 state[eid] = previous
-            if had_state:
+            if before_submit is not None:
                 save_state(state)
             else:
                 STATE.unlink()
@@ -409,7 +449,11 @@ def main():
         for eid, info in list(inflight.items()):
             record = state[eid]
             deferred = eid in deferred_retries
-            st = "failed" if deferred else api_status(record["task_id"])
+            try:
+                st = "failed" if deferred else api_status(record["task_id"])
+            except UnsafeTranscribeIdentifier:
+                restore_startup_views()
+                raise
             if st is TASK_ID_NOT_FOUND:
                 record.update(status="failed", error_code="task_id_not_found")
             elif st in TERMINAL_OK:
@@ -448,6 +492,7 @@ def main():
             save_state(state)
             if record["status"] == "success":
                 write_outputs(state, existing_views)
+                startup_views.clear()  # 新成功发布不是可撤回的启动修复。
             print(f"[{record['status']}] eid={eid} (inflight={len(inflight)})")
 
         # 达到容量上限后先轮询；释放槽位或不再有可轮询任务时恢复有界提交。

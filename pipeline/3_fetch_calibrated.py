@@ -110,26 +110,40 @@ def main():
     parser = argparse.ArgumentParser(description="拉取校对后的转录稿")
     parser.add_argument("--force", action="store_true", help="刷新已有有效稿")
     args = parser.parse_args()
+    state_error = f"[fatal] invalid_submit_state: {STATE}"
+    try:
+        state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise SystemExit(state_error) from e
+    if not isinstance(state, dict) or any(
+            not isinstance(record, dict) or any(
+                not isinstance(record[key], str) for key in ("status", "view_url") if key in record)
+            for record in state.values()):
+        raise SystemExit(state_error)
+
     rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
-    state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     # 先保留历史来源歧义，再按成功检查点筛选；否则旧正文可能被误标为当前链接。
     urls_by_eid = defaultdict(set)
-    current_views = {}
     for row in rows:
         eid, url = row.get("eid"), row.get("view_url")
-        if not eid or not isinstance(url, str) or not url.strip():
-            continue
-        urls_by_eid[eid].add(url)
+        if eid:
+            urls = urls_by_eid[eid]
+            if isinstance(url, str) and url.strip():
+                urls.add(url)
+    current_views = {}
+    for eid, urls in urls_by_eid.items():
         record = state.get(eid, {})
-        if record.get("status") == "success" and record.get("view_url") == url:
+        url = record.get("view_url", "")
+        if record.get("status") == "success" and url.strip():
+            if url not in urls:
+                raise SystemExit(f"[fatal] stale_views_missing_success_url: eid={eid!r} in {VIEW_JSON}")
             current_views[eid] = url
     ambiguous_eids = {eid for eid, urls in urls_by_eid.items() if len(urls) > 1}
+    rows = [row for row in rows if row.get("eid") not in current_views
+            or row.get("view_url") == current_views[row["eid"]]]
 
     by_vol = {}
     for i, row in enumerate(rows, 1):
-        eid = row.get("eid")
-        if eid in current_views and row.get("view_url") != current_views[eid]:
-            continue
         title = row.get("title", "")
         num = vol_num(title, i)
         # 文件名以编号开头，拒绝重复编号也就排除了清洗后同名。
