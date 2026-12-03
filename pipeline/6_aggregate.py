@@ -14,6 +14,7 @@
 用法：
   PODCAST=feihua python pipeline/6_aggregate.py            # 校验 + 聚合
   PODCAST=feihua python pipeline/6_aggregate.py --list-bad # 只吐缺失/非法集号（逗号分隔，喂回 workflow 的 vols）
+  --allow-shrink 允许移除已发布集号（不跳过旧 JSON 校验）。
 """
 import glob
 import json
@@ -142,7 +143,14 @@ def main():
     episodes = A.build_episodes(present, ep_meta)
 
     out_json = DD / "recommendations_all.json"
-    out_json.write_text(json.dumps({
+    if out_json.exists() and (previous := out_json.read_text(encoding="utf-8")):
+        old_vols = {ep["vol"] for ep in json.loads(previous)["episodes"]}
+        lost = sorted(old_vols - {ep["vol"] for ep in episodes})
+        if lost and "--allow-shrink" not in sys.argv:
+            raise SystemExit(f"[fatal] aggregate_shrink_rejected lost_vols={lost}; "
+                             "use --allow-shrink to publish anyway")
+
+    json_text = json.dumps({
         "podcast": {"key": KEY, "name": CFG.get("name", "")},
         "stats": {"episodes_with_data": len(present), "missing": missing,
                   "invalid": invalid, "counts": counts, "total_items": len(rows),
@@ -151,7 +159,7 @@ def main():
                   "distinct_cities": len(distinct_cities)},
         "episodes": episodes,
         "items": rows,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2)
 
     lines = [f"# 《{CFG.get('name','')}》推荐总清单\n"]
     lines.append(f"- 覆盖集数：{len(present)}/{TOTAL}　推荐总条数：{len(rows)}"
@@ -186,7 +194,8 @@ def main():
                 lines.append(f"\n### {cur}\n")
             lines.append(fmt(r))
 
-    (DD / "recommendations_all.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    C.atomic_write_text(out_json, json_text)
+    C.atomic_write_text(DD / "recommendations_all.md", "\n".join(lines) + "\n")
     print(f"[aggregate] items={len(rows)} unverified={unverified}")
     print(f"  -> {out_json}")
     print(f"  -> {DD/'recommendations_all.md'}")

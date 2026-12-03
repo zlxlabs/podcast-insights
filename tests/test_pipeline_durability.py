@@ -1,0 +1,215 @@
+"""运行真实流水线脚本，检查发布到磁盘和 HTTP 边界的实际内容。"""
+import ast
+import json
+import shutil
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+PIPELINE = Path(__file__).resolve().parents[1] / "pipeline"
+
+
+@pytest.fixture
+def project(tmp_path):
+    shutil.copytree(PIPELINE, tmp_path / "pipeline")
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "stub.json").write_text(json.dumps({
+        "key": "stub", "total_episodes": 3, "name_normalization": {"规范名": ["误写"]},
+    }), encoding="utf-8")
+    data = tmp_path / "data/stub"
+    for sub in ("episodes", "extracted", "transcripts"):
+        (data / sub).mkdir(parents=True)
+    return data
+
+
+def run(data, step, *args, **env):
+    return subprocess.run(
+        [sys.executable, f"pipeline/{step}.py", *args], cwd=data.parents[1],
+        env={"PODCAST": "stub", **env}, capture_output=True, text=True, timeout=10,
+    )
+
+
+def extract(data, vol):
+    (data / f"extracted/{vol:03d}.json").write_text(json.dumps({
+        "episode": {"title": f"第 {vol} 集"}, "product": [{"name": f"推荐 {vol}"}],
+    }), encoding="utf-8")
+
+
+@pytest.fixture
+def published(project):
+    data = project
+    for vol in (1, 2):
+        extract(data, vol)
+    result = run(data, "6_aggregate")
+    assert result.returncode == 0, result.stderr
+    out_json, out_md = (data / f"recommendations_all.{ext}" for ext in ("json", "md"))
+    assert [ep["vol"] for ep in json.loads(out_json.read_bytes())["episodes"]] == [1, 2]
+    assert b"VOL.001" in out_md.read_bytes()
+    return out_json, out_md
+
+
+def test_aggregate_rejects_lost_episode_at_same_count(project, published):
+    before = [p.read_bytes() for p in published]
+    (project / "extracted/001.json").unlink()
+    extract(project, 3)
+    rejected = run(project, "6_aggregate")
+    assert rejected.returncode != 0
+    assert "aggregate_shrink_rejected lost_vols=[1]" in rejected.stderr
+    assert [p.read_bytes() for p in published] == before
+
+    allowed = run(project, "6_aggregate", "--allow-shrink")
+    assert allowed.returncode == 0, allowed.stderr
+    out_json, out_md = published
+    assert [ep["vol"] for ep in json.loads(out_json.read_bytes())["episodes"]] == [2, 3]
+    assert b"VOL.001" not in out_md.read_bytes()
+    assert b"VOL.003" in out_md.read_bytes()
+
+
+def test_aggregate_preserves_corrupt_publish_but_list_bad_is_read_only(project, published):
+    out_json, _ = published
+    out_json.write_bytes(out_json.read_bytes()[:-1])
+    before = [p.read_bytes() for p in published]
+    listing = run(project, "6_aggregate", "--list-bad")
+    assert listing.returncode == 0 and listing.stdout == "3\n", listing
+    assert [p.read_bytes() for p in published] == before
+    rejected = run(project, "6_aggregate", "--allow-shrink")
+    assert rejected.returncode != 0
+    assert "JSONDecodeError" in rejected.stderr
+    assert [p.read_bytes() for p in published] == before
+
+
+@pytest.fixture
+def http_transcript():
+    payloads, paths = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(payloads.pop(0))
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", payloads, paths
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def views(data, *titles):
+    (data / "episodes/view_urls.json").write_text(json.dumps([
+        {"title": title, "view_url": f"https://fixture.invalid/view/token-{i}"}
+        for i, title in enumerate(titles, 1)
+    ]), encoding="utf-8")
+
+
+def test_fetch_preserves_normalized_transcript_until_forced(project, http_transcript):
+    base, payloads, paths = http_transcript
+    raw, refreshed = "误写：推荐。\n".encode(), "已校对。\n".encode()
+    payloads.extend([raw, refreshed])
+    views(project, "VOL.1 旧标题")
+    target = project / "transcripts/001_旧标题.txt"
+    assert run(project, "3_fetch_calibrated", VIEW_API_BASE=base).returncode == 0
+    assert target.read_bytes() == raw
+    assert run(project, "4_normalize_names", "--apply").returncode == 0
+    normalized = "规范名：推荐。\n".encode()
+    assert target.read_bytes() == normalized
+
+    views(project, "VOL.1 新标题")
+    assert run(project, "3_fetch_calibrated", VIEW_API_BASE=base).returncode == 0
+    assert run(project, "3_fetch_calibrated").returncode == 0
+    without_base = run(project, "3_fetch_calibrated", "--force")
+    assert without_base.returncode != 0 and "set VIEW_API_BASE" in without_base.stderr
+    assert paths == ["/view/token-1?raw=calibrated"]
+    assert target.read_bytes() == normalized
+
+    assert run(project, "3_fetch_calibrated", "--force", VIEW_API_BASE=base).returncode == 0
+    assert paths == ["/view/token-1?raw=calibrated"] * 2
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_bytes() == refreshed
+
+
+def test_fetch_rejects_collision_before_first_request(project, http_transcript):
+    base, payloads, paths = http_transcript
+    payloads.extend([b"first", b"second"])
+    views(project, "无集号（序号为 1）", "VOL.001 同号")
+    result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert result.returncode != 0 and "vol_num conflict: 001" in result.stderr
+    assert paths == []
+    assert not list((project / "transcripts").iterdir())
+
+
+@pytest.mark.parametrize("bad, diagnostic", [(b"\xff", "UnicodeDecodeError"), (b" \n", "len=2"), (b"", "len=0")])
+def test_fetch_rejects_invalid_response_and_preserves_old_bytes(project, http_transcript, bad, diagnostic):
+    base, payloads, paths = http_transcript
+    payloads.append(bad)
+    views(project, "VOL.1 demo")
+    target = project / "transcripts/001_demo.txt"
+    old = "旧稿\n".encode()
+    target.write_bytes(old)
+    result = run(project, "3_fetch_calibrated", "--force", VIEW_API_BASE=base)
+    assert paths == ["/view/token-1?raw=calibrated"]
+    assert result.returncode != 0 and diagnostic in result.stderr
+    assert target.read_bytes() == old
+
+
+@pytest.mark.parametrize("invalid", [b" \n", b"\xff"])
+def test_fetch_repairs_invalid_local_transcript_without_duplicate(project, http_transcript, invalid):
+    base, payloads, paths = http_transcript
+    fresh = "有效新稿\n".encode()
+    payloads.append(fresh)
+    views(project, "VOL.1 新标题")
+    target = project / "transcripts/001_旧标题.txt"
+    target.write_bytes(invalid)
+    result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert result.returncode == 0, result.stderr
+    assert paths == ["/view/token-1?raw=calibrated"]
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_bytes() == fresh
+
+
+@pytest.mark.parametrize("blank", [b"", b" \n"])
+def test_normalize_rejects_blank_transcript(project, blank):
+    target = project / "transcripts/001_demo.txt"
+    target.write_bytes(blank)
+    result = run(project, "4_normalize_names", "--apply")
+    assert result.returncode != 0 and "empty transcript" in result.stderr
+    assert target.read_bytes() == blank
+
+
+def test_normalize_rejects_bad_utf8(project):
+    target = project / "transcripts/001_demo.txt"
+    target.write_bytes(b"\xff")
+    result = run(project, "4_normalize_names", "--apply")
+    assert result.returncode != 0 and "UnicodeDecodeError" in result.stderr
+    assert target.read_bytes() == b"\xff"
+
+
+def test_pipeline_has_no_direct_text_writes():
+    violations = []
+    for path in sorted(PIPELINE.glob("*.py")):
+        # 步骤 2 的写盘由 #4 并行卡独占；合入后移除此项临时豁免。
+        if path.name in {"_common.py", "2_submit_transcribe.py"}:
+            continue
+        for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+            if not isinstance(call, ast.Call):
+                continue
+            func = call.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            modes = [kw.value for kw in call.keywords if kw.arg == "mode"]
+            modes.extend(call.args[1:2] if isinstance(func, ast.Name) else call.args[:2])
+            if name == "write_text" or (name == "open" and any(
+                isinstance(mode, ast.Constant) and isinstance(mode.value, str)
+                and mode.value in {"w", "wt", "wb", "w+", "wt+", "wb+", "w+t", "w+b"}
+                for mode in modes
+            )):
+                violations.append(f"{path.name}:{call.lineno}")
+    assert not violations, f"请使用 _common.atomic_write_text: {violations}"

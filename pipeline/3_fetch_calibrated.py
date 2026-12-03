@@ -7,8 +7,10 @@
 命名用零填充的 VOL 号前缀，便于按集顺序排序；标题里若无 VOL 号则回退为序号。
 view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSCRIBE_API_BASE）。
 
-用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py
+用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py [--force]
+默认保留已存在的有效转录稿；--force 才刷新有效稿。
 """
+import argparse
 import json
 import os
 import re
@@ -50,38 +52,52 @@ def token_from_url(view_url):
 def fetch_calibrated(token):
     url = f"{API_BASE}/view/{urllib.parse.quote(token)}?raw=calibrated"
     with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as r:
-        return r.status, r.read().decode("utf-8", "replace")
+        return r.status, r.read().decode("utf-8")
 
 
 def main():
-    if not API_BASE:
-        raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
-    rows = json.load(open(VIEW_JSON, encoding="utf-8"))
-    ok, fail = 0, []
+    parser = argparse.ArgumentParser(description="拉取校对后的转录稿")
+    parser.add_argument("--force", action="store_true", help="刷新已有有效稿")
+    args = parser.parse_args()
+    rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
+    by_vol = {}
     for i, row in enumerate(rows, 1):
         title = row.get("title", "")
+        num = vol_num(title, i)
+        if num in by_vol:
+            raise SystemExit(f"[fatal] vol_num conflict: {num:03d}: "
+                             f"{by_vol[num].get('title', '')!r} / {title!r}")
+        by_vol[num] = row
+
+    saved = skipped = 0
+    for num, row in by_vol.items():
+        matches = list(OUT_DIR.glob(f"{num:03d}_*.txt"))
+        if len(matches) > 1:
+            raise SystemExit(f"[fatal] multiple transcripts for {num:03d}")
+        fpath = matches[0] if matches else OUT_DIR / f"{num:03d}_{clean_title(row.get('title', ''))}.txt"
+        if matches and not args.force:
+            try:
+                local = fpath.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                pass  # 无效旧稿只有在拿到有效新稿后才替换。
+            else:
+                if local.strip():
+                    skipped += 1
+                    continue
+        if not API_BASE:
+            raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
         view_url = row.get("view_url", "")
         if not view_url:
-            fail.append((title, "no view_url"))
-            continue
-        num = vol_num(title, i)
-        fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
-        try:
-            code, text = fetch_calibrated(token_from_url(view_url))
-        except Exception as e:
-            fail.append((fpath.name, repr(e)[:80]))
-        else:
-            if code != 200 or not text.strip():
-                fail.append((fpath.name, f"code={code} len={len(text)}"))
-                continue
-            C.atomic_write_text(fpath, text)
-            ok += 1
-            if i % 20 == 0:
-                print(f"  {i}/{len(rows)} ... {fpath.name}")
+            raise SystemExit(f"[fatal] {fpath.name}: no view_url")
+        code, text = fetch_calibrated(token_from_url(view_url))
+        if code != 200 or not text.strip():
+            raise SystemExit(f"[fatal] {fpath.name}: code={code} len={len(text)}")
+        C.atomic_write_text(fpath, text)
+        saved += 1
+        if saved % 20 == 0:
+            print(f"  saved {saved}/{len(rows)} ... {fpath.name}")
         time.sleep(0.2)
-    print(f"[done] saved={ok} failed={len(fail)} -> {OUT_DIR}")
-    for f in fail[:20]:
-        print("  FAIL", f)
+    print(f"[done] saved={saved} skipped={skipped} -> {OUT_DIR}")
 
 
 if __name__ == "__main__":

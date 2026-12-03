@@ -166,6 +166,7 @@ def test_transcript_publishes_only_after_fsync(isolated_scripts, monkeypatch, sy
 
     monkeypatch.setattr(os, "fsync", observe_sync)
     script = scripts / "3_fetch_calibrated.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--force"])
     if sync_fails:
         with pytest.raises(OSError) as raised:
             runpy.run_path(str(script), run_name="__main__")
