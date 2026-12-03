@@ -23,6 +23,7 @@ CFG = C.load_config()
 KEY = CFG["key"]
 DD = C.ensure_dirs(KEY)
 VIEW_JSON = DD / "episodes" / "view_urls.json"
+STATE = DD / "state" / "submit_state.json"
 OUT_DIR = DD / "transcripts"
 
 API_BASE = (os.environ.get("VIEW_API_BASE")
@@ -56,11 +57,23 @@ def fetch_calibrated(token):
 def main():
     if not API_BASE:
         raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
-    rows = json.load(open(VIEW_JSON, encoding="utf-8"))
+    rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
+    state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    # 只有在清单中确实找得到当前成功链接时，才忽略同集历史链接。
+    current_views = {}
+    for row in rows:
+        eid, url = row.get("eid"), row.get("view_url")
+        record = state.get(eid, {})
+        if (record.get("status") == "success" and isinstance(url, str) and url.strip()
+                and record.get("view_url") == url):
+            current_views[eid] = url
     ok, fail = 0, []
     for i, row in enumerate(rows, 1):
         title = row.get("title", "")
         view_url = row.get("view_url", "")
+        eid = row.get("eid")
+        if eid in current_views and view_url != current_views[eid]:
+            continue
         if not view_url:
             fail.append((title, "no view_url"))
             continue

@@ -20,7 +20,7 @@ import os
 import time
 import urllib.request
 import urllib.error
-from collections import Counter
+from collections import Counter, defaultdict
 from http.client import IncompleteRead
 from urllib.parse import urlsplit
 
@@ -51,6 +51,7 @@ TERMINAL_BAD = {"failed", "error"}
 TASK_ID_NOT_FOUND = object()  # 区分 HTTP 错误码和正常响应中的 status 字符串。
 GLOBAL_HTTP_ERRORS = {401, 403, 404, 405}
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+SINGLE_LINE_TITLE = str.maketrans("\r\n\t\u2028\u2029", "     ")
 
 
 def is_http_url(url):
@@ -141,7 +142,7 @@ def load_state():
     return state
 
 
-def read_txt_views():
+def read_txt_views(json_rows, episodes):
     error = f"[fatal] corrupt_transcribe_views: {VIEW_TXT}"
     try:
         with VIEW_TXT.open(encoding="utf-8", newline="") as stream:
@@ -152,32 +153,59 @@ def read_txt_views():
         raise SystemExit(f"{error}: {e}") from e
     if text and not text.endswith("\n"):
         raise SystemExit(f"{error}: missing final newline")
+
+    # 旧写入器未转义标题。只接纳有原始标题佐证的物理续行，不能把坏记录当作标题。
+    legacy_titles = defaultdict(list)
+    for url, source in ((None, episodes), ("view_url", json_rows)):
+        for row in source:
+            first, *rest = row.get("title", "").split("\n")
+            if rest:
+                legacy_titles[row[url] if url else None, first].append(rest)
+    lines = text.split("\n")[:-1]
     rows = []
-    for number, line in enumerate(text.split("\n"), 1):
-        line = line.removesuffix("\r")
+    until = 0
+    for index, physical in enumerate(lines):
+        if index < until:
+            continue
+        line = physical.removesuffix("\r")
         if not line.strip():
             continue
         fields = line.split("\t", 1)
         if len(fields) != 2 or not is_http_url(fields[0]):
-            raise SystemExit(f"{error}: invalid record line={number}")
+            raise SystemExit(f"{error}: invalid record line={index + 1}")
         url, title = fields
+        raw_title = physical.split("\t", 1)[1]
+        candidates = legacy_titles.get((url, raw_title), []) + legacy_titles.get((None, raw_title), [])
+        extra = max((len(rest) for rest in candidates
+                     if rest == lines[index + 1:index + 1 + len(rest)]), default=0)
+        if extra:
+            until = index + 1 + extra
+            title = "\n".join([raw_title, *lines[index + 1:until]])
         rows.append({"view_url": url, "title": title})
     return rows
 
 
-def recover_view_eids(rows, episodes, explicit_eids, *fields):
-    def metadata(row):
-        return tuple(row.get(field, "") for field in fields)
+def recover_view_eids(rows, episodes, explicit_eids, *fields, single_line_titles=False):
+    def metadata(row, normalize):
+        return tuple(row.get(field, "").translate(SINGLE_LINE_TITLE) if normalize and field == "title"
+                     else row.get(field, "") for field in fields)
 
-    episode_by_metadata = {metadata(ep): ep["eid"] for ep in episodes}
-    episode_counts = Counter(map(metadata, episodes))
-    view_counts = Counter(map(metadata, rows))
+    indexes = []
+    for normalize in (False, True) if single_line_titles else (False,):
+        keys = [metadata(ep, normalize) for ep in episodes]
+        indexes.append((normalize, dict(zip(keys, episodes)), Counter(keys),
+                        Counter(metadata(row, normalize) for row in rows)))
     for row in rows:
         eid = row.get("eid")
         if eid is None:
-            key = metadata(row)
-            if all(key) and episode_counts[key] == view_counts[key] == 1:
-                eid = episode_by_metadata[key]
+            for normalize, episode_by_metadata, episode_counts, view_counts in indexes:
+                key = metadata(row, normalize)
+                if all(key) and episode_counts[key] == view_counts[key] == 1:
+                    episode = episode_by_metadata[key]
+                    eid = episode["eid"]
+                    if normalize and eid not in explicit_eids:
+                        row = dict(row, title=episode["title"])
+                    break
             if eid is None or eid in explicit_eids:
                 eid = f"legacy-view:{row['view_url']}"
         yield dict(row, eid=eid, status="success")
@@ -192,29 +220,35 @@ def merge_existing_views(state, episodes):
     if not isinstance(rows, list):
         raise SystemExit(f"{error}: expected an array")
     explicit_eids = set()
+    by_url = {}
     for index, row in enumerate(rows):
         if (not isinstance(row, dict)
                 or not isinstance(row.get("view_url"), str) or not row["view_url"].strip()
                 or not all(isinstance(row.get(key, ""), str) for key in ("title", "pubDate"))):
             raise SystemExit(f"{error}: invalid record index={index}")
-        if "eid" in row:
-            eid = row["eid"]
-            if not isinstance(eid, str) or not eid.strip():
-                raise SystemExit(f"{error}: invalid eid at index={index}")
+        eid = row.get("eid", "")
+        if "eid" in row and (not isinstance(eid, str) or not eid.strip()):
+            raise SystemExit(f"{error}: invalid eid at index={index}")
+        url = row["view_url"]
+        first = by_url.get(url, {})
+        merged = {**row, **first}
+        if eid and not eid.startswith("legacy-view:"):
             explicit_eids.add(eid)
+            if not first.get("eid") or first["eid"].startswith("legacy-view:"):
+                merged["eid"] = eid
+        by_url[url] = merged
 
-    txt_rows = read_txt_views()
+    txt_rows = read_txt_views(rows, episodes)
     # URL 是投影的身份，eid 只用于恢复检查点。先保留 JSON 顺序和字段，再补 TXT。
-    existing_views = {}
-    for view in recover_view_eids(rows, episodes, explicit_eids, "title", "pubDate"):
-        url = view["view_url"]
-        existing_views[url] = {**view, **existing_views.get(url, {})}
-    json_count = len(existing_views)
-    for view in recover_view_eids(txt_rows, episodes, set(), "title"):
+    existing_views = {view["view_url"]: view for view in
+                      recover_view_eids(by_url.values(), episodes, explicit_eids, "title", "pubDate")}
+    for view in recover_view_eids(txt_rows, episodes, set(), "title", single_line_titles=True):
         existing_views.setdefault(view["view_url"], view).setdefault("title", view["title"])
     for view in existing_views.values():
         state.setdefault(view["eid"], view)
-    return existing_views, len(existing_views) > json_count
+    needs_rewrite = len(existing_views) > len(by_url) or len(by_url) < len(rows) or any(
+        "\n" in view["title"] for view in txt_rows)
+    return existing_views, needs_rewrite
 
 
 def save_state(state):
@@ -251,9 +285,8 @@ def write_outputs(state, existing_views):
         existing_views[url] = {**existing_views.get(url, {}), **record}
     ok = list(existing_views.values())
     C.atomic_write_text(VIEW_JSON, json.dumps(ok, ensure_ascii=False, indent=2))
-    single_line = str.maketrans("\r\n\t\u2028\u2029", "     ")
     C.atomic_write_text(VIEW_TXT, "".join(
-        f"{v['view_url']}\t{v.get('title', '').translate(single_line)}\n" for v in ok))
+        f"{v['view_url']}\t{v.get('title', '').translate(SINGLE_LINE_TITLE)}\n" for v in ok))
 
 
 def require_submit_confirmation(eids):
@@ -268,15 +301,16 @@ def main():
                         help="after manual verification, retry episodes left in submitting")
     retry_unknown = parser.parse_args().retry_unknown
     if API_BASE_SETTING is not None and (
-            any(char in API_BASE_SETTING for char in "?#<>") or not is_http_url(API_BASE_SETTING)):
+            any(char in API_BASE_SETTING for char in "?#<>") or not is_http_url(API_BASE_SETTING)
+            or "%" in urlsplit(API_BASE_SETTING).netloc):
         raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host and port, "
-                         "without query, fragment, angle brackets or whitespace")
+                         "without encoded authority, query, fragment, angle brackets or whitespace")
     loaded_state = load_state()
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
-    existing_views, recovered_from_txt = merge_existing_views(state, eps)
-    if loaded_state is not None or recovered_from_txt or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
+    existing_views, needs_rewrite = merge_existing_views(state, eps)
+    if loaded_state is not None or needs_rewrite or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
         write_outputs(state, existing_views)
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
     if not retry_unknown:
