@@ -102,8 +102,8 @@ def test_pipeline_uses_dotenv_podcast_unless_overridden(project, dotenv):
 def published(project):
     data = project
     (data / "transcripts/001_demo.txt").write_text("有效转录稿\n", encoding="utf-8")
-    for vol in (1, 2):
-        extract(data, vol)
+    extract(data, 1, quotes=("有效转录稿",))
+    extract(data, 2)
     result = run(data, "6_aggregate")
     assert result.returncode == 0, result.stderr
     out_json, out_md = (data / f"recommendations_all.{ext}" for ext in ("json", "md"))
