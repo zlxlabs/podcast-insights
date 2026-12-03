@@ -136,17 +136,25 @@ def test_submit_state_does_not_reuse_fixed_temp(isolated_scripts):
 
 @pytest.mark.parametrize("sync_fails", [True, False], ids=["sync-fails", "sync-ok"])
 def test_transcript_publishes_only_after_fsync(isolated_scripts, monkeypatch, sync_fails):
-    """同步时旧稿仍可读，失败保留旧稿且清理临时文件，成功发布新稿。"""
+    """同步时仍可读旧稿，成功后先发布新稿再发布其来源，失败清理临时文件。"""
     scripts, data = isolated_scripts
     monkeypatch.setenv("VIEW_API_BASE", "http://127.0.0.1")
     (data / "episodes" / "view_urls.json").write_text(
-        '[{"title": "VOL.1 demo", "view_url": "http://127.0.0.1/view/new"}]', encoding="utf-8")
+        '[{"eid": "ep-1", "title": "VOL.1 demo", "view_url": "http://127.0.0.1/view/new"}]',
+        encoding="utf-8",
+    )
     target = data / "transcripts" / "001_demo.txt"
+    meta = target.with_name(".transcript_meta.json")
+    expected_meta = (
+        b'{\n  "001_demo.txt": {\n    "eid": "ep-1",\n    "title": "VOL.1 demo",\n'
+        b'    "view_url": "http://127.0.0.1/view/new"\n  }\n}'
+    )
     target.parent.mkdir()
     old, new = "旧稿\n".encode(), "已校对新稿\n".encode()
     target.write_bytes(old)
     response = io.BytesIO(new)
     response.status = 200
+    response.headers = {"Content-Type": "text/plain"}
     monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: response)
 
     error = OSError("injected fsync failure")
@@ -154,12 +162,18 @@ def test_transcript_publishes_only_after_fsync(isolated_scripts, monkeypatch, sy
     sync_calls = []
 
     def observe_sync(fd):
-        """检查同步前的真实文件内容，按场景注入同步失败。"""
+        """检查两份产物同步前的实际字节和发布顺序。"""
         staged, = set(target.parent.iterdir()) - {target}
         assert os.path.samestat(os.fstat(fd), staged.stat())
-        assert staged.read_bytes() == new
-        assert target.read_bytes() == old
-        sync_calls.append(staged)
+        assert not meta.exists()
+        payload = staged.read_bytes()
+        if not sync_calls:
+            assert payload == new
+            assert target.read_bytes() == old
+        else:
+            assert payload == expected_meta
+            assert target.read_bytes() == new
+        sync_calls.append(payload)
         if sync_fails:
             raise error
         sync(fd)
@@ -171,8 +185,12 @@ def test_transcript_publishes_only_after_fsync(isolated_scripts, monkeypatch, sy
         with pytest.raises(OSError) as raised:
             runpy.run_path(str(script), run_name="__main__")
         assert raised.value is error
+        assert sync_calls == [new]
+        assert target.read_bytes() == old
+        assert set(target.parent.iterdir()) == {target}
     else:
         runpy.run_path(str(script), run_name="__main__")
-    assert len(sync_calls) == 1
-    assert target.read_bytes() == (old if sync_fails else new)
-    assert list(target.parent.iterdir()) == [target]
+        assert sync_calls == [new, expected_meta]
+        assert target.read_bytes() == new
+        assert meta.read_bytes() == expected_meta
+        assert set(target.parent.iterdir()) == {target, meta}
