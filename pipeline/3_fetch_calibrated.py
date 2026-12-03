@@ -11,7 +11,8 @@ view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSC
 默认保留同源的有效转录稿（eid、原题、view_url 均相同；无 eid 时原题和链接均须非空）；
 首次升级没有侧车时，保留没有命名歧义的有效历史稿；未入列稿先登记摘要，入列时再回填来源。
 --force 强制刷新。
-同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录，不参与下游按编号匹配。
+同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录；筛选空出的旧编号归档到 archive/。
+两种归档均不参与下游按编号匹配。
 """
 import argparse
 import hashlib
@@ -22,15 +23,20 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from collections import defaultdict
+from importlib import import_module
 from pathlib import Path
 
 import _common as C
 
+SUBMIT = import_module("2_submit_transcribe")
+
 C.load_dotenv()
 CFG = C.load_config()
 KEY = CFG["key"]
-DD = C.ensure_dirs(KEY)
+DD = C.data_dir(KEY)
 VIEW_JSON = DD / "episodes" / "view_urls.json"
+STATE = DD / "state" / "submit_state.json"
 OUT_DIR = DD / "transcripts"
 META_JSON = OUT_DIR / ".transcript_meta.json"
 
@@ -104,15 +110,95 @@ def fetch_calibrated(token, filename):
     return text
 
 
+def episode_ids_by_title(rows, state):
+    # 公开节目清单可能只覆盖近期节目，不能替代两份本地历史来源。
+    sources = [(row.get("eid"), row.get("title")) for row in rows]
+    sources.extend((eid, record.get("title")) for eid, record in state.items())
+    path = VIEW_JSON.with_name("episodes.json")
+    if path.exists():
+        episodes = SUBMIT.read_strict_json(path, "episodes")
+        error = f"[fatal] corrupt_transcribe_episodes: {path}"
+        if not isinstance(episodes, list):
+            raise SystemExit(f"{error}: expected an array")
+        for index, row in enumerate(episodes):
+            if (not isinstance(row, dict) or not isinstance(row.get("eid"), str)
+                    or not row["eid"].strip() or not isinstance(row.get("title"), str)):
+                raise SystemExit(f"{error}: invalid record index={index}")
+            sources.append((row["eid"], row["title"]))
+
+    ids_by_title = defaultdict(set)
+    for eid, title in sources:
+        if eid and not eid.startswith("legacy-view:") and title:
+            ids_by_title[title.translate(SUBMIT.SINGLE_LINE_TITLE)].add(eid)
+    return ids_by_title
+
+
 def main():
     parser = argparse.ArgumentParser(description="拉取校对后的转录稿")
     parser.add_argument("--force", action="store_true", help="刷新已有有效稿")
     args = parser.parse_args()
+    state = {}
+    if STATE.exists():
+        try:
+            state = SUBMIT.load_state(STATE) or {}
+        except SystemExit as e:
+            raise SystemExit(f"[fatal] invalid_submit_state: {STATE}") from e
+
+    # load_state 已保证成功记录的 URL 非空。
+    current_views = {eid: record["view_url"] for eid, record in state.items()
+                     if record["status"] == "success"}
+    if current_views and not VIEW_JSON.exists():
+        raise SystemExit(f"[fatal] stale_views_missing_success_url: {VIEW_JSON}")
+
     rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
+    # 先保留历史来源歧义，再按成功检查点筛选；否则旧正文可能被误标为当前链接。
+    urls_by_eid = defaultdict(set)
+    listed_urls = set()
+    for row in rows:
+        eid, url = row.get("eid"), row.get("view_url")
+        if isinstance(url, str) and url.strip():
+            listed_urls.add(url)
+            if eid:
+                urls_by_eid[eid].add(url)
+    for eid, url in current_views.items():
+        if url not in listed_urls:
+            raise SystemExit(f"[fatal] stale_views_missing_success_url: eid={eid!r} in {VIEW_JSON}")
+    ambiguous_eids = {eid for eid, urls in urls_by_eid.items() if len(urls) > 1}
+    ids_by_title = episode_ids_by_title(rows, state)
+    current_sources = [
+        (row["eid"], row["view_url"], (row.get("title") or "").translate(SUBMIT.SINGLE_LINE_TITLE),
+         vol_num(row.get("title"), None))
+        for row in rows if row.get("eid") in current_views
+        and not row["eid"].startswith("legacy-view:") and row.get("view_url") == current_views[row["eid"]]
+    ]
+    active_rows = []
+    superseded_numbers = defaultdict(set)
+    for orig_idx, row in enumerate(rows, 1):
+        eid, url = row.get("eid"), row.get("view_url")
+        superseding_eids = set()
+        if eid in current_views and url != current_views[eid]:
+            superseding_eids.add(eid)
+        elif (eid or "").startswith("legacy-view:"):
+            title = (row.get("title") or "").translate(SUBMIT.SINGLE_LINE_TITLE)
+            number = vol_num(title, None)  # 无 VOL 时不能用清单序号判断是否同一集。
+            superseding_eids = {
+                current_eid for current_eid, current_url, current_title, current_num in current_sources
+                if url != current_url
+                and ((number is not None and number == current_num)
+                     or (number is None and title == current_title
+                         and ids_by_title.get(title) == {current_eid}))
+            }
+        if superseding_eids:
+            ambiguous_eids.update(superseding_eids)
+            for current_eid in superseding_eids:
+                superseded_numbers[current_eid].add(vol_num(row.get("title"), orig_idx))
+            continue
+        active_rows.append((orig_idx, row))
+
     by_vol = {}
-    for i, row in enumerate(rows, 1):
+    for orig_idx, row in active_rows:
         title = row.get("title", "")
-        num = vol_num(title, i)
+        num = vol_num(title, orig_idx)
         # 文件名以编号开头，拒绝重复编号也就排除了清洗后同名。
         if num in by_vol:
             raise SystemExit(f"[fatal] vol_num conflict: {num:03d}: "
@@ -122,6 +208,7 @@ def main():
         source["eid"] = source["eid"] or None
         by_vol[num] = (fpath, source)
 
+    C.ensure_dirs(KEY)
     if META_JSON.exists():
         metadata = json.loads(META_JSON.read_text(encoding="utf-8"))
         if not isinstance(metadata, dict):
@@ -131,7 +218,8 @@ def main():
         if not args.force:
             # 整批回填后再下载，避免刷新中途失败留下只迁移了一部分的侧车。
             for num, (fpath, source) in by_vol.items():
-                if (has_source(source) and not displaced_transcripts(num, fpath)
+                if (source["eid"] not in ambiguous_eids and has_source(source)
+                        and not displaced_transcripts(num, fpath)
                         and read_valid_transcript(fpath) is not None):
                     metadata[fpath.name] = source
             # 只扫描能匹配清单命名的活动稿；同一集号已在清单中时不信任错名旧稿。
@@ -164,7 +252,8 @@ def main():
         displaced = displaced_transcripts(num, fpath)
         reuse = not args.force and same_source and read_valid_transcript(fpath) is not None
         promote = False
-        if (not args.force and fpath.name not in metadata and has_source(source)
+        if (not args.force and source["eid"] not in ambiguous_eids
+                and fpath.name not in metadata and has_source(source)
                 and not displaced and fpath.name in legacy_unlisted):
             body = read_valid_transcript(fpath)
             promote = (body is not None
@@ -185,18 +274,23 @@ def main():
                     del metadata["legacy_unlisted"]
             C.atomic_write_text(META_JSON, json.dumps(metadata, ensure_ascii=False, indent=2))
 
-        if displaced:
-            # 步骤 5/6 按编号查稿：保留错名旧稿字节，但不留在活动文件集合。
-            archive = Path(tempfile.mkdtemp(prefix=".displaced-", dir=OUT_DIR))
-            for path in displaced:
+        # 已分配的编号由自己的有效稿处理；被筛掉且空出的编号也不能再被步骤 5/6 读到。
+        retired = [path for old_num in sorted(superseded_numbers[source["eid"]] - by_vol.keys())
+                   for path in sorted(OUT_DIR.glob(f"{old_num:03d}_*.txt"))]
+        for paths, archive_root in ((displaced, OUT_DIR), (retired, OUT_DIR / "archive")):
+            if not paths:
+                continue
+            archive_root.mkdir(exist_ok=True)
+            archive = Path(tempfile.mkdtemp(prefix=".displaced-", dir=archive_root))
+            for path in paths:
                 path.rename(archive / path.name)
-            print(f"[archive] vol={num:03d} files={len(displaced)} -> {archive}")
+            print(f"[archive] vol={num:03d} files={len(paths)} -> {archive}")
         if reuse or promote:
             skipped += 1
             continue
         saved += 1
         if saved % 20 == 0:
-            print(f"  saved {saved}/{len(rows)} ... {fpath.name}")
+            print(f"  saved {saved}/{len(active_rows)} ... {fpath.name}")
         time.sleep(0.2)
     print(f"[done] saved={saved} skipped={skipped} -> {OUT_DIR}")
 

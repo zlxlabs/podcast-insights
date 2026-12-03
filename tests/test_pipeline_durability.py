@@ -897,8 +897,7 @@ def test_normalize_rejects_bad_utf8(project):
 def test_pipeline_has_no_direct_text_writes():
     violations = []
     for path in sorted(PIPELINE.glob("*.py")):
-        # 步骤 2 的写盘由 #4 并行卡独占；合入后移除此项临时豁免。
-        if path.name in {"_common.py", "2_submit_transcribe.py"}:
+        if path.name == "_common.py":
             continue
         for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if not isinstance(call, ast.Call):
