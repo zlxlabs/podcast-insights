@@ -169,10 +169,16 @@ def main():
             for ep in previous["episodes"]
         ):
             raise SystemExit(f"[fatal] invalid_existing_aggregate_episodes: {out_json}")
+        old_rows = previous.get("items")
+        if not isinstance(old_rows, list) or any(
+            not isinstance(row, dict) or type(row.get("vol")) is not int or row["vol"] < 1
+            or not isinstance(row.get("quote_unverified"), bool)
+            for row in old_rows
+        ):
+            raise SystemExit(f"[fatal] invalid_existing_aggregate_items: {out_json}")
         if "--allow-shrink" not in sys.argv:
             old_vols = {ep["vol"] for ep in previous["episodes"]}
             lost = sorted(old_vols - present.keys())
-            old_rows = previous["items"]
             old_counts = Counter(row["vol"] for row in old_rows)
             new_counts = Counter(row["vol"] for row in rows)
             emptied = sorted((old_counts.keys() & present.keys()) - new_counts.keys())

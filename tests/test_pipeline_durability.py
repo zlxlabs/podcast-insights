@@ -1,5 +1,6 @@
 """运行真实流水线脚本，检查发布到磁盘和 HTTP 边界的实际内容。"""
 import ast
+import hashlib
 import json
 import shutil
 import subprocess
@@ -252,6 +253,34 @@ def test_aggregate_rejects_invalid_existing_episodes(project, published, args, i
     assert [p.read_bytes() for p in published] == before
 
 
+@pytest.mark.parametrize("args", [(), ("--allow-shrink",)], ids=["default", "allow-shrink"])
+@pytest.mark.parametrize("invalid", [
+    pytest.param({}, id="missing-items"),
+    pytest.param({"items": None}, id="null-items"),
+    pytest.param({"items": {}}, id="non-list-items"),
+    pytest.param({"items": [None]}, id="non-object-row"),
+    pytest.param({"items": [{"quote_unverified": False}]}, id="missing-vol"),
+    pytest.param({"items": [{"vol": True, "quote_unverified": False}]}, id="boolean-vol"),
+    pytest.param({"items": [{"vol": "1", "quote_unverified": False}]}, id="string-vol"),
+    pytest.param({"items": [{"vol": 0, "quote_unverified": False}]}, id="nonpositive-vol"),
+    pytest.param({"items": [{"vol": 1}]}, id="missing-quote-flag"),
+    pytest.param({"items": [{"vol": 1, "quote_unverified": 0}]}, id="non-boolean-quote-flag"),
+])
+def test_aggregate_rejects_invalid_existing_items(project, published, args, invalid):
+    out_json, _ = published
+    previous = json.loads(out_json.read_bytes())
+    del previous["items"]
+    out_json.write_bytes(json.dumps(previous | invalid).encode())
+    before = [p.read_bytes() for p in published]
+    extract(project, 3)
+
+    rejected = run(project, "6_aggregate", *args)
+
+    assert rejected.returncode != 0, rejected.stdout
+    assert rejected.stderr == f"[fatal] invalid_existing_aggregate_items: {out_json}\n"
+    assert [p.read_bytes() for p in published] == before
+
+
 @pytest.mark.parametrize("invalid, diagnostic", [
     (b"", "empty transcript"),
     (b" \n\t", "empty transcript"),
@@ -464,6 +493,65 @@ def test_fetch_migrates_normalized_transcripts_without_sidecar(
     assert result.returncode == 0, result.stderr
     assert "saved=0 skipped=2" in result.stdout
     assert meta.read_bytes() == persisted
+
+
+@pytest.mark.parametrize("change", ["unchanged", "empty-list", "edited", "collision", "force"])
+def test_fetch_checks_unlisted_history_when_views_are_completed(project, http_transcript, change):
+    base, payloads, paths = http_transcript
+    titles = ("VOL.1 节目", "VOL.2 散步")
+    first = project / "transcripts/001_节目.txt"
+    second = first.with_name("002_散步.txt")
+    meta = first.with_name(".transcript_meta.json")
+    normalized = ["规范名：第一集。\n".encode(), "规范名：第二集。\r\n".encode()]
+    for path, body in zip((first, second), normalized):
+        path.write_bytes(body)
+    first.with_name("003_异常.txt").write_bytes(b"<h1>503</h1>")
+    first.with_name("004_同号甲.txt").write_bytes(normalized[0])
+    first.with_name("004_同号乙.txt").write_bytes(normalized[1])
+    archive = first.parent / "archive"
+    archive.mkdir()
+    (archive / "005_归档.txt").write_bytes(normalized[1])
+    feed = project / "episodes/view_urls.json"
+    listed = () if change == "empty-list" else titles[:1]
+    views(project, *listed)
+    assert not meta.exists()
+    refreshed = "下载的新稿。\n".encode()
+    payloads.extend([("text/plain", refreshed)] * 2)
+
+    initial = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+
+    assert initial.returncode == 0, initial.stderr
+    assert paths == []
+    assert [first.read_bytes(), second.read_bytes()] == normalized
+    listed_sources = {first.name: json.loads(feed.read_bytes())[0]} if listed else {}
+    assert json.loads(meta.read_bytes()) == listed_sources | {
+        "legacy_unlisted": {
+            path.name: {"sha256": hashlib.sha256(body).hexdigest()}
+            for path, body in zip((first, second), normalized) if path.name not in listed_sources
+        },
+    }
+
+    sibling = second.with_name("002_同号.txt")
+    if change == "edited":
+        second.write_bytes(normalized[1] + b"edited\n")
+    if change == "collision":
+        sibling.write_bytes(normalized[1])
+    views(project, *titles)
+    args = ("--force",) if change == "force" else ()
+    completed = run(project, "3_fetch_calibrated", *args, VIEW_API_BASE=base)
+
+    assert completed.returncode == 0, completed.stderr
+    fetched = {1, 2} if change == "force" else {2} if change in ("edited", "collision") else set()
+    assert paths == [f"/view/token-{i}?raw=calibrated" for i in sorted(fetched)]
+    assert [first.read_bytes(), second.read_bytes()] == [
+        refreshed if i in fetched else body for i, body in enumerate(normalized, 1)
+    ]
+    assert json.loads(meta.read_bytes()) == dict(zip(
+        (first.name, second.name), json.loads(feed.read_bytes()),
+    ))
+    if change == "collision":
+        archived, = first.parent.glob(f".displaced-*/{sibling.name}")
+        assert not sibling.exists() and archived.read_bytes() == normalized[1]
 
 
 def test_fetch_preserves_normalized_transcript_until_forced(project, http_transcript):
