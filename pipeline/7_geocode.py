@@ -53,8 +53,7 @@ def load_cache() -> dict:
 
 
 def save_cache(cache: dict) -> None:
-    GEO.write_text(json.dumps(cache, ensure_ascii=False, indent=2,
-                              sort_keys=True), encoding="utf-8")
+    C.atomic_write_text(GEO, json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 def _query(city, extra):

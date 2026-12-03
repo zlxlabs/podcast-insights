@@ -7,14 +7,22 @@
 命名用零填充的 VOL 号前缀，便于按集顺序排序；标题里若无 VOL 号则回退为序号。
 view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSCRIBE_API_BASE）。
 
-用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py
+用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py [--force]
+默认保留同源的有效转录稿（eid、原题、view_url 均相同；无 eid 时原题和链接均须非空）；
+首次升级没有侧车时，保留没有命名歧义的有效历史稿；未入列稿先登记摘要，入列时再回填来源。
+--force 强制刷新。
+同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录，不参与下游按编号匹配。
 """
+import argparse
+import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import _common as C
 
@@ -25,12 +33,14 @@ DD = C.ensure_dirs(KEY)
 VIEW_JSON = DD / "episodes" / "view_urls.json"
 STATE = DD / "state" / "submit_state.json"
 OUT_DIR = DD / "transcripts"
+META_JSON = OUT_DIR / ".transcript_meta.json"
 
 API_BASE = (os.environ.get("VIEW_API_BASE")
             or os.environ.get("TRANSCRIBE_API_BASE", "")).rstrip("/")
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 VOL_RE = re.compile(r'VOL[._]?\s*0*(\d+)', re.IGNORECASE)
+IGNORABLE_PREFIX = re.compile(r'[\s\ufeff]*(?:<!--.*?-->[\s\ufeff]*)*', re.DOTALL)
 
 
 def vol_num(title, fallback):
@@ -48,15 +58,57 @@ def token_from_url(view_url):
     return view_url.rstrip('/').split('/view/')[-1].split('?')[0]
 
 
-def fetch_calibrated(token):
+def validate_transcript(body):
+    """解码正文，返回原始文本与拒绝原因（有效时为 None）。"""
+    text = body.decode("utf-8")
+    stripped = text[IGNORABLE_PREFIX.match(text).end():]
+    if stripped.startswith("<") or (not stripped and "<!--" in text):
+        return text, "HTML/XML response is not a transcript"
+    if not stripped:
+        return text, f"len={len(text)} (empty transcript)"
+    return text, None
+
+
+def read_valid_transcript(path):
+    if not path.exists():
+        return None
+    body = path.read_bytes()
+    try:
+        _, error = validate_transcript(body)
+    except UnicodeDecodeError:
+        return None  # 无效旧稿只有在拿到有效新稿后才替换。
+    return body if error is None else None
+
+
+def has_source(source):
+    return (source["view_url"] and source["title"] is not None
+            and (source["eid"] is not None or source["title"]))
+
+
+def displaced_transcripts(num, fpath):
+    return sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
+
+
+def fetch_calibrated(token, filename):
     url = f"{API_BASE}/view/{urllib.parse.quote(token)}?raw=calibrated"
     with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as r:
-        return r.status, r.read().decode("utf-8", "replace")
+        code = r.status
+        if code != 200:
+            raise SystemExit(f"[fatal] {filename}: code={code}")
+        content_type = r.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if content_type != "text/plain":
+            raise SystemExit(f"[fatal] {filename}: unexpected content type {content_type!r}")
+        body = r.read()
+    text, error = validate_transcript(body)
+    if error is not None:
+        raise SystemExit(f"[fatal] {filename}: code={code} {error}")
+    return text
 
 
 def main():
-    if not API_BASE:
-        raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
+    parser = argparse.ArgumentParser(description="拉取校对后的转录稿")
+    parser.add_argument("--force", action="store_true", help="刷新已有有效稿")
+    args = parser.parse_args()
     rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     # 只有在清单中确实找得到当前成功链接时，才忽略同集历史链接。
@@ -67,34 +119,100 @@ def main():
         if (record.get("status") == "success" and isinstance(url, str) and url.strip()
                 and record.get("view_url") == url):
             current_views[eid] = url
-    ok, fail = 0, []
+
+    by_vol = {}
     for i, row in enumerate(rows, 1):
-        title = row.get("title", "")
-        view_url = row.get("view_url", "")
         eid = row.get("eid")
-        if eid in current_views and view_url != current_views[eid]:
+        if eid in current_views and row.get("view_url") != current_views[eid]:
             continue
-        if not view_url:
-            fail.append((title, "no view_url"))
-            continue
+        title = row.get("title", "")
         num = vol_num(title, i)
+        # 文件名以编号开头，拒绝重复编号也就排除了清洗后同名。
+        if num in by_vol:
+            raise SystemExit(f"[fatal] vol_num conflict: {num:03d}: "
+                             f"{by_vol[num][1]['title']!r} / {title!r}")
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
-        try:
-            code, text = fetch_calibrated(token_from_url(view_url))
-        except Exception as e:
-            fail.append((fpath.name, repr(e)[:80]))
-        else:
-            if code != 200 or not text.strip():
-                fail.append((fpath.name, f"code={code} len={len(text)}"))
-                continue
-            C.atomic_write_text(fpath, text)
-            ok += 1
-            if i % 20 == 0:
-                print(f"  {i}/{len(rows)} ... {fpath.name}")
+        source = {key: row.get(key) for key in ("eid", "title", "view_url")}
+        source["eid"] = source["eid"] or None
+        by_vol[num] = (fpath, source)
+
+    if META_JSON.exists():
+        metadata = json.loads(META_JSON.read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict):
+            raise SystemExit(f"[fatal] {META_JSON}: expected an object keyed by transcript filename")
+    else:
+        metadata = {}
+        if not args.force:
+            # 整批回填后再下载，避免刷新中途失败留下只迁移了一部分的侧车。
+            for num, (fpath, source) in by_vol.items():
+                if (has_source(source) and not displaced_transcripts(num, fpath)
+                        and read_valid_transcript(fpath) is not None):
+                    metadata[fpath.name] = source
+            # 只扫描能匹配清单命名的活动稿；同一集号已在清单中时不信任错名旧稿。
+            legacy_unlisted = {}
+            for path in sorted(OUT_DIR.glob("*.txt")):
+                match = re.match(r"([0-9]{3,})_", path.name)
+                if not match or not path.is_file():
+                    continue
+                num = int(match[1])
+                if match[1] != f"{num:03d}" or num in by_vol or displaced_transcripts(num, path):
+                    continue
+                body = read_valid_transcript(path)
+                if body is not None:
+                    legacy_unlisted[path.name] = {"sha256": hashlib.sha256(body).hexdigest()}
+            if legacy_unlisted:
+                metadata["legacy_unlisted"] = legacy_unlisted
+            if metadata:
+                C.atomic_write_text(META_JSON, json.dumps(metadata, ensure_ascii=False, indent=2))
+
+    legacy_unlisted = metadata.get("legacy_unlisted", {})
+    if not isinstance(legacy_unlisted, dict):
+        raise SystemExit(f"[fatal] {META_JSON}: expected legacy_unlisted to be an object")
+    saved = skipped = 0
+    for num, (fpath, source) in by_vol.items():
+        view_url = source["view_url"]
+        prior = metadata.get(fpath.name)
+        same_source = (has_source(source) and isinstance(prior, dict)
+                       and (prior | {"eid": prior.get("eid") or None}) == source)
+        # 无 VOL 的序号会漂移；编号相同不能证明是同一期。
+        displaced = displaced_transcripts(num, fpath)
+        reuse = not args.force and same_source and read_valid_transcript(fpath) is not None
+        promote = False
+        if (not args.force and fpath.name not in metadata and has_source(source)
+                and not displaced and fpath.name in legacy_unlisted):
+            body = read_valid_transcript(fpath)
+            promote = (body is not None
+                       and legacy_unlisted[fpath.name] == {"sha256": hashlib.sha256(body).hexdigest()})
+
+        if not reuse:
+            if not promote:
+                if not API_BASE:
+                    raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
+                if not view_url:
+                    raise SystemExit(f"[fatal] {fpath.name}: no view_url")
+                text = fetch_calibrated(token_from_url(view_url), fpath.name)
+                C.atomic_write_text(fpath, text)
+            metadata[fpath.name] = source
+            if fpath.name in legacy_unlisted:
+                del legacy_unlisted[fpath.name]
+                if not legacy_unlisted:
+                    del metadata["legacy_unlisted"]
+            C.atomic_write_text(META_JSON, json.dumps(metadata, ensure_ascii=False, indent=2))
+
+        if displaced:
+            # 步骤 5/6 按编号查稿：保留错名旧稿字节，但不留在活动文件集合。
+            archive = Path(tempfile.mkdtemp(prefix=".displaced-", dir=OUT_DIR))
+            for path in displaced:
+                path.rename(archive / path.name)
+            print(f"[archive] vol={num:03d} files={len(displaced)} -> {archive}")
+        if reuse or promote:
+            skipped += 1
+            continue
+        saved += 1
+        if saved % 20 == 0:
+            print(f"  saved {saved}/{len(rows)} ... {fpath.name}")
         time.sleep(0.2)
-    print(f"[done] saved={ok} failed={len(fail)} -> {OUT_DIR}")
-    for f in fail[:20]:
-        print("  FAIL", f)
+    print(f"[done] saved={saved} skipped={skipped} -> {OUT_DIR}")
 
 
 if __name__ == "__main__":

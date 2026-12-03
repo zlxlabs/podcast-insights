@@ -14,8 +14,6 @@
   PODCAST=feihua python pipeline/4_normalize_names.py          # 演练（dry-run）
   PODCAST=feihua python pipeline/4_normalize_names.py --apply  # 实际写盘
 """
-import glob
-import os
 import sys
 from collections import Counter
 
@@ -24,7 +22,7 @@ import _common as C
 CFG = C.load_config()
 KEY = CFG["key"]
 DD = C.data_dir(KEY)
-TRANS = str(DD / "transcripts")
+TRANS = DD / "transcripts"
 
 APPLY = "--apply" in sys.argv
 
@@ -38,13 +36,15 @@ HOSTS = CFG.get("hosts", [])
 
 
 def main():
-    files = sorted(glob.glob(TRANS + "/*.txt"))
+    files = sorted(TRANS.glob("*.txt"))
     if not files:
         raise SystemExit(f"[fatal] no transcripts under {TRANS}")
     totals = Counter()
     changed = 0
     for fp in files:
-        t = open(fp, encoding="utf-8").read()
+        t = fp.read_text(encoding="utf-8")
+        if not t.strip():
+            raise SystemExit(f"[fatal] empty transcript: {fp}")
         orig = t
         for a, b in GLOBAL_REPL:
             c = t.count(a)
@@ -59,7 +59,7 @@ def main():
         if t != orig:
             changed += 1
             if APPLY:
-                open(fp, "w", encoding="utf-8").write(t)
+                C.atomic_write_text(fp, t)
 
     mode = "APPLIED" if APPLY else "DRY-RUN (use --apply to write)"
     print(f"[{mode}] files_total={len(files)} files_to_change={changed}")
@@ -69,7 +69,7 @@ def main():
     # 覆盖率自检（按当前磁盘内容统计；--apply 后即为最终结果）
     print("=== host coverage (files containing canonical name) ===")
     for h in HOSTS:
-        n = sum(1 for fp in files if h in open(fp, encoding="utf-8").read())
+        n = sum(1 for fp in files if h in fp.read_text(encoding="utf-8"))
         print(f"  {h}: {n}/{len(files)}")
 
 

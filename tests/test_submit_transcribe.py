@@ -88,6 +88,8 @@ def api(project):
             if reply is not None:
                 code, payload = reply
                 self.send_response(code)
+                if isinstance(payload, bytes):
+                    self.send_header("Content-Type", "text/plain")
                 self.end_headers()
                 self.wfile.write(payload if isinstance(payload, bytes) else json.dumps(payload).encode())
             else:
@@ -614,12 +616,18 @@ def test_fetch_uses_current_success_without_overwriting_from_same_episode_histor
                              env={"PODCAST": "stub", "VIEW_API_BASE": base},
                              capture_output=True, text=True, timeout=4)
 
-    assert fetched.returncode == 0, fetched.stderr
-    current_only = consumer_checkpoint == "current"
-    assert (data / "transcripts" / "236_节目.txt").read_bytes() == (body_current if current_only else body_older)
-    expected_paths = ["/api/task/current", "/view/view-current?raw=calibrated"]
-    if not current_only:
-        expected_paths.append("/view/view-older?raw=calibrated")
+    transcripts = data / "transcripts"
+    expected_paths = ["/api/task/current"]
+    if consumer_checkpoint == "current":
+        assert fetched.returncode == 0, fetched.stderr
+        assert (transcripts / "236_节目.txt").read_bytes() == body_current
+        assert json.loads((transcripts / ".transcript_meta.json").read_bytes()) == {
+            "236_节目.txt": {key: current[key] for key in ("eid", "title", "view_url")},
+        }
+        expected_paths.append("/view/view-current?raw=calibrated")
+    else:
+        assert fetched.returncode != 0 and "vol_num conflict: 236" in fetched.stderr
+        assert list(transcripts.iterdir()) == []
     assert [(method, path) for method, path, *_ in requests] == [("GET", path) for path in expected_paths]
     assert (view_json.read_bytes(), view_txt.read_bytes()) == projection
 

@@ -78,8 +78,8 @@ def build_inputs():
     for vol, d in sorted(extracted.items()):
         inp = P.build_episode_input(vol, descs.get(vol, ""), d)
         n_items += len(inp["items"])
-        (INPUTS_DIR / f"{vol:03d}.json").write_text(
-            json.dumps(inp, ensure_ascii=False, indent=2), encoding="utf-8")
+        C.atomic_write_text(INPUTS_DIR / f"{vol:03d}.json",
+                            json.dumps(inp, ensure_ascii=False, indent=2))
     print(f"[build-inputs] {len(extracted)} 集 / {n_items} 条 -> {INPUTS_DIR}")
 
 
@@ -100,13 +100,13 @@ def apply_file(raw_path, threshold):
     touched = {P.parse_id(c["id"])[0] for c in auto if P.parse_id(c["id"])}
     for vol in sorted(touched):
         if vol in extracted:
-            (EXTRACTED / f"{vol:03d}.json").write_text(
-                json.dumps(extracted[vol], ensure_ascii=False, indent=2), encoding="utf-8")
+            C.atomic_write_text(EXTRACTED / f"{vol:03d}.json",
+                                json.dumps(extracted[vol], ensure_ascii=False, indent=2))
 
-    (DD / "corrections_review.json").write_text(
-        json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
-    (DD / "corrections_applied.json").write_text(
-        json.dumps(auto, ensure_ascii=False, indent=2), encoding="utf-8")
+    C.atomic_write_text(DD / "corrections_review.json",
+                        json.dumps(review, ensure_ascii=False, indent=2))
+    C.atomic_write_text(DD / "corrections_applied.json",
+                        json.dumps(auto, ensure_ascii=False, indent=2))
     print(f"[apply] 审核单 -> {DD/'corrections_review.json'}（{len(review)} 条）")
     print(f"[apply] 已改留档 -> {DD/'corrections_applied.json'}（{len(auto)} 条）")
     print("[next] 重跑 6_aggregate + 7_geocode 重生成前端数据")
