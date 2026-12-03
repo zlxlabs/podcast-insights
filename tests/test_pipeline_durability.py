@@ -301,6 +301,171 @@ def views(data, *titles):
     ]), encoding="utf-8")
 
 
+@pytest.fixture
+def baseline_fetch(project):
+    # a5087e3 的无侧车下载脚本原样留存；测试不依赖 Git 历史是否可用。
+    script = project.parents[1] / "pipeline/3_fetch_calibrated_baseline.py"
+    script.write_text(r'''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+步骤3：把每集"校对过"的转录稿(?raw=calibrated)拉到本地为 TXT。
+  data/<key>/episodes/view_urls.json  ->  data/<key>/transcripts/{vol:03d}_{title}.txt
+
+命名用零填充的 VOL 号前缀，便于按集顺序排序；标题里若无 VOL 号则回退为序号。
+view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSCRIBE_API_BASE）。
+
+用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py
+"""
+import json
+import os
+import re
+import time
+import urllib.parse
+import urllib.request
+
+import _common as C
+
+C.load_dotenv()
+CFG = C.load_config()
+KEY = CFG["key"]
+DD = C.ensure_dirs(KEY)
+VIEW_JSON = DD / "episodes" / "view_urls.json"
+OUT_DIR = DD / "transcripts"
+
+API_BASE = (os.environ.get("VIEW_API_BASE")
+            or os.environ.get("TRANSCRIBE_API_BASE", "")).rstrip("/")
+
+ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+VOL_RE = re.compile(r'VOL[._]?\s*0*(\d+)', re.IGNORECASE)
+
+
+def vol_num(title, fallback):
+    m = VOL_RE.search(title or "")
+    return int(m.group(1)) if m else fallback
+
+
+def clean_title(title):
+    t = re.sub(r'[｜|]?\s*VOL[._]?\s*\d+\s*', '', title or '', flags=re.IGNORECASE)
+    t = t.strip(' ：:｜|·-')
+    return (ILLEGAL.sub('_', t)[:80]) or "untitled"
+
+
+def token_from_url(view_url):
+    return view_url.rstrip('/').split('/view/')[-1].split('?')[0]
+
+
+def fetch_calibrated(token):
+    url = f"{API_BASE}/view/{urllib.parse.quote(token)}?raw=calibrated"
+    with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as r:
+        return r.status, r.read().decode("utf-8", "replace")
+
+
+def main():
+    if not API_BASE:
+        raise SystemExit("[fatal] set VIEW_API_BASE or TRANSCRIBE_API_BASE (.env)")
+    rows = json.load(open(VIEW_JSON, encoding="utf-8"))
+    ok, fail = 0, []
+    for i, row in enumerate(rows, 1):
+        title = row.get("title", "")
+        view_url = row.get("view_url", "")
+        if not view_url:
+            fail.append((title, "no view_url"))
+            continue
+        num = vol_num(title, i)
+        fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
+        try:
+            code, text = fetch_calibrated(token_from_url(view_url))
+        except Exception as e:
+            fail.append((fpath.name, repr(e)[:80]))
+        else:
+            if code != 200 or not text.strip():
+                fail.append((fpath.name, f"code={code} len={len(text)}"))
+                continue
+            C.atomic_write_text(fpath, text)
+            ok += 1
+            if i % 20 == 0:
+                print(f"  {i}/{len(rows)} ... {fpath.name}")
+        time.sleep(0.2)
+    print(f"[done] saved={ok} failed={len(fail)} -> {OUT_DIR}")
+    for f in fail[:20]:
+        print("  FAIL", f)
+
+
+if __name__ == "__main__":
+    main()
+''', encoding="utf-8")
+    return script.stem
+
+
+@pytest.mark.parametrize("bad, displaced", [
+    (None, False), (b"<h1>503 Service Unavailable</h1>", False), (None, True),
+], ids=["all-valid", "legacy-html", "local-number-collision"])
+def test_fetch_migrates_normalized_transcripts_without_sidecar(
+    project, http_transcript, baseline_fetch, bad, displaced,
+):
+    base, payloads, paths = http_transcript
+    raw = "误写：推荐。\n".encode()
+    normalized = "规范名：推荐。\n".encode()
+    fresh = "已校对的新稿。\n".encode()
+    views(project, "VOL.1 城市/散步", "VOL.2 节目")
+    first = project / "transcripts/001_城市_散步.txt"
+    second = first.with_name("002_节目.txt")
+    meta = first.with_name(".transcript_meta.json")
+    rows = json.loads((project / "episodes/view_urls.json").read_bytes())
+    expected = {first.name: rows[0], second.name: rows[1]}
+    requests = [f"/view/token-{i}?raw=calibrated" for i in (1, 2)]
+    payloads.extend([("text/plain", bad if bad is not None else raw), ("text/plain", raw)])
+    result = run(project, baseline_fetch, VIEW_API_BASE=base)
+    assert result.returncode == 0, result.stderr
+    assert paths == requests
+    assert first.read_bytes() == (bad if bad is not None else raw)
+    assert second.read_bytes() == raw
+    assert not meta.exists()
+    paths.clear()
+
+    result = run(project, "4_normalize_names", "--apply")
+    assert result.returncode == 0, result.stderr
+    before = bad if bad is not None else normalized
+    assert first.read_bytes() == before
+    assert second.read_bytes() == normalized
+    assert not meta.exists()
+
+    sibling = first.with_name("001_旧标题.txt")
+    refresh = bad is not None or displaced
+    if displaced:
+        sibling.write_bytes(raw)
+    if refresh:
+        payloads.append(("text/plain", b" "))
+        rejected = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+        assert paths == requests[:1]
+        assert rejected.returncode != 0 and "len=1" in rejected.stderr
+        assert first.read_bytes() == before
+        assert second.read_bytes() == normalized
+        # 首条刷新失败也不能让后续可信稿在下一次执行时失去来源。
+        assert json.loads(meta.read_bytes()) == {second.name: rows[1]}
+        if displaced:
+            assert sibling.read_bytes() == raw
+        paths.clear()
+
+    payloads.extend([("text/plain", fresh), ("text/plain", raw)])
+    result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert result.returncode == 0, result.stderr
+    assert paths == (requests[:1] if refresh else [])
+    assert first.read_bytes() == (fresh if refresh else normalized)
+    assert second.read_bytes() == normalized
+    assert json.loads(meta.read_bytes()) == expected
+    if displaced:
+        assert not sibling.exists()
+        archived, = first.parent.glob(f".displaced-*/{sibling.name}")
+        assert archived.read_bytes() == raw
+
+    persisted = meta.read_bytes()
+    result = run(project, "3_fetch_calibrated")
+    assert result.returncode == 0, result.stderr
+    assert "saved=0 skipped=2" in result.stdout
+    assert meta.read_bytes() == persisted
+
+
 def test_fetch_preserves_normalized_transcript_until_forced(project, http_transcript):
     base, payloads, paths = http_transcript
     raw, refreshed = "误写：推荐。\n".encode(), "已校对。\n".encode()
@@ -432,14 +597,23 @@ def test_fetch_does_not_skip_after_unnumbered_episode_order_shifts(project, http
     assert "saved=0 skipped=2" in reused.stdout
 
 
-def test_fetch_rejects_collision_before_first_request(project, http_transcript):
+@pytest.mark.parametrize("titles, existing", [
+    (("无集号（序号为 1）", "VOL.001 同号"), None),
+    (("VOL.1 城市/散步", "VOL.001 城市:散步"), "001_城市_散步.txt"),
+], ids=["same-volume", "same-sanitized-filename"])
+def test_fetch_rejects_collision_before_first_request(project, http_transcript, titles, existing):
     base, payloads, paths = http_transcript
     payloads.extend([("text/plain", b"first"), ("text/plain", b"second")])
-    views(project, "无集号（序号为 1）", "VOL.001 同号")
+    views(project, *titles)
+    directory = project / "transcripts"
+    if existing:
+        (directory / existing).write_bytes(b"historical transcript\n")
     result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
     assert result.returncode != 0 and "vol_num conflict: 001" in result.stderr
     assert paths == []
-    assert not list((project / "transcripts").iterdir())
+    assert {path.name: path.read_bytes() for path in directory.iterdir()} == (
+        {existing: b"historical transcript\n"} if existing else {}
+    )
 
 
 @pytest.mark.parametrize("bad, diagnostic", [(b"\xff", "UnicodeDecodeError"), (b" \n", "len=2"), (b"", "len=0")])
@@ -473,15 +647,15 @@ def test_fetch_refreshes_same_filename_without_matching_source(project, http_tra
     old, new = "旧稿\n".encode(), "新稿\n".encode()
     first = {"title": "城市/散步", "view_url": "https://fixture.invalid/view/token-1"} | identity
     if change is None:
-        target.write_bytes(old)  # 旧版本已下载，但未记录来源。
-        before = None
+        target.write_bytes(old)
+        meta.write_text("{}", encoding="utf-8")  # 已升级，但此文件没有来源记录。
     else:
         feed.write_text(json.dumps([first]), encoding="utf-8")
         payloads.append(("text/plain", old))
         result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
         assert result.returncode == 0, result.stderr
         assert paths == ["/view/token-1?raw=calibrated"]
-        before = meta.read_bytes() if meta.exists() else None
+    before = meta.read_bytes()
 
     current = first | (change or {})
     feed.write_text(json.dumps([current]), encoding="utf-8")
@@ -493,10 +667,7 @@ def test_fetch_refreshes_same_filename_without_matching_source(project, http_tra
     assert paths == initial_paths + [request]
     assert rejected.returncode != 0 and "len=1" in rejected.stderr
     assert target.read_bytes() == old
-    if before is None:
-        assert not meta.exists()
-    else:
-        assert meta.read_bytes() == before
+    assert meta.read_bytes() == before
 
     refreshed = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
     assert refreshed.returncode == 0, refreshed.stderr

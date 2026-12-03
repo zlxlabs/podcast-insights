@@ -9,7 +9,7 @@ view 路由是公开的，无需鉴权；只需 VIEW_API_BASE（缺省取 TRANSC
 
 用法：  PODCAST=feihua python pipeline/3_fetch_calibrated.py [--force]
 默认保留同源的有效转录稿（eid、原题、view_url 均相同；无 eid 时原题和链接均须非空）；
---force 强制刷新。
+首次升级没有侧车时，保留没有命名歧义的有效历史稿并回填来源；--force 强制刷新。
 同编号、标题不匹配的旧稿会在确认当前稿有效后移入隐藏目录，不参与下游按编号匹配。
 """
 import argparse
@@ -66,6 +66,25 @@ def validate_transcript(body):
     return text, None
 
 
+def valid_local_transcript(path):
+    if not path.exists():
+        return False
+    try:
+        _, error = validate_transcript(path.read_bytes())
+    except UnicodeDecodeError:
+        return False  # 无效旧稿只有在拿到有效新稿后才替换。
+    return error is None
+
+
+def has_source(source):
+    return (source["view_url"] and source["title"] is not None
+            and (source["eid"] is not None or source["title"]))
+
+
+def displaced_transcripts(num, fpath):
+    return sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
+
+
 def fetch_calibrated(token, filename):
     url = f"{API_BASE}/view/{urllib.parse.quote(token)}?raw=calibrated"
     with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as r:
@@ -91,37 +110,39 @@ def main():
     for i, row in enumerate(rows, 1):
         title = row.get("title", "")
         num = vol_num(title, i)
+        # 文件名以编号开头，拒绝重复编号也就排除了清洗后同名。
         if num in by_vol:
             raise SystemExit(f"[fatal] vol_num conflict: {num:03d}: "
-                             f"{by_vol[num].get('title', '')!r} / {title!r}")
-        by_vol[num] = row
-
-    metadata = json.loads(META_JSON.read_text(encoding="utf-8")) if META_JSON.exists() else {}
-    if not isinstance(metadata, dict):
-        raise SystemExit(f"[fatal] {META_JSON}: expected an object keyed by transcript filename")
-
-    saved = skipped = 0
-    for num, row in by_vol.items():
-        title = row.get("title", "")
+                             f"{by_vol[num][1]['title']!r} / {title!r}")
         fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
         source = {key: row.get(key) for key in ("eid", "title", "view_url")}
         source["eid"] = source["eid"] or None
+        by_vol[num] = (fpath, source)
+
+    if META_JSON.exists():
+        metadata = json.loads(META_JSON.read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict):
+            raise SystemExit(f"[fatal] {META_JSON}: expected an object keyed by transcript filename")
+    else:
+        metadata = {}
+        if not args.force:
+            # 整批回填后再下载，避免刷新中途失败留下只迁移了一部分的侧车。
+            for num, (fpath, source) in by_vol.items():
+                if (has_source(source) and not displaced_transcripts(num, fpath)
+                        and valid_local_transcript(fpath)):
+                    metadata[fpath.name] = source
+            if metadata:
+                C.atomic_write_text(META_JSON, json.dumps(metadata, ensure_ascii=False, indent=2))
+
+    saved = skipped = 0
+    for num, (fpath, source) in by_vol.items():
         view_url = source["view_url"]
         prior = metadata.get(fpath.name)
-        same_source = (view_url and source["title"] is not None
-                       and (source["eid"] is not None or source["title"])
-                       and isinstance(prior, dict)
+        same_source = (has_source(source) and isinstance(prior, dict)
                        and (prior | {"eid": prior.get("eid") or None}) == source)
         # 无 VOL 的序号会漂移；编号相同不能证明是同一期。
-        displaced = sorted(set(OUT_DIR.glob(f"{num:03d}_*.txt")) - {fpath})
-        reuse = False
-        if not args.force and same_source and fpath.exists():
-            try:
-                _, error = validate_transcript(fpath.read_bytes())
-            except UnicodeDecodeError:
-                pass  # 无效旧稿只有在拿到有效新稿后才替换。
-            else:
-                reuse = error is None
+        displaced = displaced_transcripts(num, fpath)
+        reuse = not args.force and same_source and valid_local_transcript(fpath)
 
         if not reuse:
             if not API_BASE:
