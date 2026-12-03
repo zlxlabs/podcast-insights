@@ -119,6 +119,12 @@ def main():
         except SystemExit as e:
             raise SystemExit(f"[fatal] invalid_submit_state: {STATE}") from e
 
+    # load_state 已保证成功记录的 URL 非空。
+    current_views = {eid: record["view_url"] for eid, record in state.items()
+                     if record["status"] == "success"}
+    if current_views and not VIEW_JSON.exists():
+        raise SystemExit(f"[fatal] stale_views_missing_success_url: {VIEW_JSON}")
+
     rows = json.loads(VIEW_JSON.read_text(encoding="utf-8"))
     # 先保留历史来源歧义，再按成功检查点筛选；否则旧正文可能被误标为当前链接。
     urls_by_eid = defaultdict(set)
@@ -129,19 +135,35 @@ def main():
             listed_urls.add(url)
             if eid:
                 urls_by_eid[eid].add(url)
-    current_views = {}
-    for eid, record in state.items():
-        if record["status"] == "success":
-            url = record["view_url"]
-            if url not in listed_urls:
-                raise SystemExit(f"[fatal] stale_views_missing_success_url: eid={eid!r} in {VIEW_JSON}")
-            current_views[eid] = url
+    for eid, url in current_views.items():
+        if url not in listed_urls:
+            raise SystemExit(f"[fatal] stale_views_missing_success_url: eid={eid!r} in {VIEW_JSON}")
     ambiguous_eids = {eid for eid, urls in urls_by_eid.items() if len(urls) > 1}
-    rows = [row for row in rows if row.get("eid") not in current_views
-            or row.get("view_url") == current_views[row["eid"]]]
+    current_sources = [
+        (row["eid"], row["view_url"], row.get("title"), vol_num(row.get("title"), None))
+        for row in rows if row.get("eid") in current_views
+        and not row["eid"].startswith("legacy-view:") and row.get("view_url") == current_views[row["eid"]]
+    ]
+    active_rows = []
+    for row in rows:
+        eid, url = row.get("eid"), row.get("view_url")
+        if eid in current_views and url != current_views[eid]:
+            continue
+        if (eid or "").startswith("legacy-view:"):
+            title = row.get("title")
+            number = vol_num(title, None)  # 无 VOL 时不能用清单序号判断是否同一集。
+            superseding_eids = {
+                current_eid for current_eid, current_url, current_title, current_num in current_sources
+                if url != current_url
+                and ((title and title == current_title) or (number is not None and number == current_num))
+            }
+            if superseding_eids:
+                ambiguous_eids.update(superseding_eids)
+                continue
+        active_rows.append(row)
 
     by_vol = {}
-    for i, row in enumerate(rows, 1):
+    for i, row in enumerate(active_rows, 1):
         title = row.get("title", "")
         num = vol_num(title, i)
         # 文件名以编号开头，拒绝重复编号也就排除了清洗后同名。
@@ -230,7 +252,7 @@ def main():
             continue
         saved += 1
         if saved % 20 == 0:
-            print(f"  saved {saved}/{len(rows)} ... {fpath.name}")
+            print(f"  saved {saved}/{len(active_rows)} ... {fpath.name}")
         time.sleep(0.2)
     print(f"[done] saved={saved} skipped={skipped} -> {OUT_DIR}")
 
