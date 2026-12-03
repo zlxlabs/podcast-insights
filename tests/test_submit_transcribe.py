@@ -263,6 +263,90 @@ def test_txt_only_recovers_234_links_before_polling_inflight(project, api, check
     assert view_txt.read_bytes() == original_links
 
 
+@pytest.mark.parametrize("checkpoint", [True, False], ids=["inflight-checkpoint", "no-checkpoint"])
+@pytest.mark.parametrize("overlap", ["url", "episode"])
+def test_partial_json_recovers_txt_history_before_polling(project, api, checkpoint, overlap):
+    _, data = project
+    base, replies, requests, _ = api
+    old = [episode(f"old-{i:03}") for i in range(234)]
+    state_path = write_episodes(project, *old[:-1])
+    published = [dict(task_record(ep["eid"], ep["eid"]), status="success",
+                      view_url=f"https://fixture/view/{ep['eid']}") for ep in old]
+    if overlap == "url":
+        published[0] = dict(published[0], title="旧标题")
+    state_path.write_text(json.dumps({row["eid"]: row for row in published}), encoding="utf-8")
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    produced = subprocess.run(**cli(project), capture_output=True, timeout=4)
+    assert produced.returncode == 0, produced.stderr
+    assert view_txt.read_bytes() == "".join(f"{row['view_url']}\t{row['title']}\n" for row in published).encode()
+
+    # 模拟两份投影来自不同发布时刻；TXT 保留真实发布器写出的历史字节。
+    if checkpoint:
+        write_episodes(project, *old[:-1], episode("new", 2))
+    structured = dict(published[0], title=old[0]["title"])
+    if overlap == "episode":
+        structured["view_url"] = "https://fixture/view/replacement"
+    legacy = dict(structured)
+    del legacy["eid"]
+    view_json.write_text(json.dumps([legacy]), encoding="utf-8")
+    original_state = json.dumps({"new": task_record("new", "t", day=2)}).encode()
+    if checkpoint:
+        state_path.write_bytes(original_state)
+    else:
+        state_path.unlink()
+    before_poll = []
+
+    def forbidden():
+        before_poll.append((view_json.read_bytes(), view_txt.read_bytes()))
+        return 403, {}
+
+    if checkpoint:
+        replies.append(forbidden)
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    if checkpoint:
+        assert result.returncode == 1 and "GET /api/task/ http=403" in result.stderr
+        assert [(method, path) for method, path, *_ in requests] == [("GET", "/api/task/t")]
+        assert requests[0][-1] == state_path.read_bytes() == original_state
+    else:
+        assert result.returncode == 0, result.stderr
+        assert requests == [] and not state_path.exists()
+    expected_rows = [dict(eid=row["eid"], view_url=row["view_url"], title=row["title"], status="success")
+                     for row in published[1:]]
+    expected_rows[-1]["eid"] = f"legacy-view:{expected_rows[-1]['view_url']}"
+    expected_rows.append(structured)
+    output = (view_json.read_bytes(), view_txt.read_bytes())
+    assert json.loads(output[0]) == expected_rows
+    assert output[1] == "".join(f"{row['view_url']}\t{row['title']}\n" for row in expected_rows).encode()
+    if checkpoint:
+        assert before_poll == [output]
+
+
+@pytest.mark.parametrize("has_json", [True, False], ids=["with-json", "txt-only"])
+@pytest.mark.parametrize("terminator", [b"", b"\r"], ids=["no-newline", "bare-cr"])
+def test_truncated_txt_halts_without_mutating_projection_or_state(project, api, has_json, terminator):
+    _, data = project
+    base, _, requests, _ = api
+    state_path = write_episodes(project, episode("old"), episode("new", 2))
+    original_state = json.dumps({"new": task_record("new", "t", day=2)}).encode()
+    state_path.write_bytes(original_state)
+    view_json, view_txt = (data / "episodes" / f"view_urls.{suffix}" for suffix in ("json", "txt"))
+    snapshots = {state_path: original_state, view_txt: (
+        "https://fixture/view/valid\t保留\nhttps://fixture/view/old\t节目 o".encode() + terminator)}
+    if has_json:
+        snapshots[view_json] = b'[{"view_url":"https://fixture/view/valid"}]\n'
+    for path, content in snapshots.items():
+        path.write_bytes(content)
+
+    result = subprocess.run(**cli(project, base), capture_output=True, timeout=4)
+
+    assert result.returncode == 1
+    assert f"corrupt_transcribe_views: {view_txt}: missing final newline" in result.stderr
+    assert requests == []
+    assert {path: path.read_bytes() for path in snapshots} == snapshots
+    assert view_json.exists() == has_json
+
+
 @pytest.mark.parametrize("damaged", [b"not-a-url\tbad\n", b"https:///view\tbad\n",
                                       b"https://fixture/view/no-tab\n", b"\xff"],
                          ids=["no-scheme", "no-host", "no-tab", "invalid-utf8"])
@@ -456,10 +540,15 @@ def test_duplicate_state_key_preserves_state_and_views(project, damaged, key):
 
 
 @pytest.mark.parametrize("checkpoint", [False, True], ids=["no-checkpoint", "with-checkpoint"])
-@pytest.mark.parametrize("bad_base", ["not-a-url", "ftp://fixture", "https:///path", "https://fixture:bad"],
-                         ids=["not-url", "wrong-scheme", "no-host", "invalid-port"])
-def test_invalid_api_base_halts_before_writing_intent_or_views(project, checkpoint, bad_base):
+@pytest.mark.parametrize("bad_base", ["not-a-url", "ftp://fixture", "https:///path", "https://fixture:bad",
+                                     "https://<your-transcribe-host>", "#view", "#"],
+                         ids=["not-url", "wrong-scheme", "no-host", "invalid-port",
+                              "placeholder-host", "fragment", "empty-fragment"])
+def test_invalid_api_base_halts_before_writing_intent_or_views(project, api, checkpoint, bad_base):
     _, data = project
+    base, _, requests, _ = api
+    if bad_base.startswith("#"):
+        bad_base = base + bad_base
     state_path = write_episodes(project, episode("a"))
     if checkpoint:
         state_path.write_bytes(b"{}\n")
@@ -468,10 +557,11 @@ def test_invalid_api_base_halts_before_writing_intent_or_views(project, checkpoi
     for path, content in views.items():
         path.write_bytes(content)
 
-    result = subprocess.run(**cli(project, bad_base), capture_output=True, timeout=4)
+    result = subprocess.run(**cli(project, bad_base, https_proxy=base), capture_output=True, timeout=4)
 
     assert result.returncode == 1
     assert "invalid TRANSCRIBE_API_BASE" in result.stderr
+    assert requests == []
     if checkpoint:
         assert state_path.read_bytes() == b"{}\n"
     else:

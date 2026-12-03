@@ -143,13 +143,17 @@ def load_state():
 def read_txt_views():
     error = f"[fatal] corrupt_transcribe_views: {VIEW_TXT}"
     try:
-        text = VIEW_TXT.read_text(encoding="utf-8")
+        with VIEW_TXT.open(encoding="utf-8", newline="") as stream:
+            text = stream.read()
     except FileNotFoundError:
         return []
     except UnicodeDecodeError as e:
         raise SystemExit(f"{error}: {e}") from e
+    if text and not text.endswith("\n"):
+        raise SystemExit(f"{error}: missing final newline")
     rows = []
     for number, line in enumerate(text.split("\n"), 1):
+        line = line.removesuffix("\r")
         if not line.strip():
             continue
         url, tab, title = line.partition("\t")
@@ -159,14 +163,29 @@ def read_txt_views():
     return rows
 
 
+def recover_view_eids(rows, episodes, explicit_eids, *fields):
+    def metadata(row):
+        return tuple(row.get(field, "") for field in fields)
+
+    episode_by_metadata = {metadata(ep): ep["eid"] for ep in episodes}
+    episode_counts = Counter(map(metadata, episodes))
+    view_counts = Counter(map(metadata, rows))
+    for row in rows:
+        eid = row.get("eid")
+        if eid is None:
+            key = metadata(row)
+            if all(key) and episode_counts[key] == view_counts[key] == 1:
+                eid = episode_by_metadata[key]
+            if eid is None or eid in explicit_eids:
+                eid = f"legacy-view:{row['view_url']}"
+        yield eid, dict(row, eid=eid, status="success")
+
+
 def merge_existing_views(state, episodes):
     try:
         rows = read_strict_json(VIEW_JSON, "views")
     except FileNotFoundError:
-        rows = read_txt_views()
-        from_txt = True
-    else:
-        from_txt = False
+        rows = []
     error = f"[fatal] corrupt_transcribe_views: {VIEW_JSON}"
     if not isinstance(rows, list):
         raise SystemExit(f"{error}: expected an array")
@@ -182,27 +201,19 @@ def merge_existing_views(state, episodes):
                 raise SystemExit(f"{error}: invalid or duplicate eid at index={index}")
             explicit_eids.add(eid)
 
-    # 旧 JSON 用标题和日期匹配；TXT 只有标题，不补造日期，保持旧链接顺序。
-    def metadata(row):
-        if from_txt:
-            return (row.get("title", ""),)
-        return row.get("title", ""), row.get("pubDate", "")
-
-    episode_by_metadata = {metadata(ep): ep["eid"] for ep in episodes}
-    episode_counts = Counter(map(metadata, episodes))
-    view_counts = Counter(map(metadata, rows))
+    txt_rows = read_txt_views()
+    # JSON 优先；旧 JSON 用标题和日期，TXT 仅用唯一标题匹配，不补造日期。
     existing_views = {}
-    for row in rows:
-        eid = row.get("eid")
-        if eid is None:
-            key = metadata(row)
-            if all(key) and episode_counts[key] == view_counts[key] == 1:
-                eid = episode_by_metadata[key]
-            if eid is None or eid in explicit_eids:
-                eid = f"legacy-view:{row['view_url']}"
-        view = existing_views.setdefault(eid, dict(row, eid=eid, status="success"))
+    for eid, view in recover_view_eids(rows, episodes, explicit_eids, "title", "pubDate"):
+        existing_views.setdefault(eid, view)
+    json_urls = {view["view_url"] for view in existing_views.values()}
+    json_count = len(existing_views)
+    for eid, view in recover_view_eids(txt_rows, episodes, set(), "title"):
+        if view["view_url"] not in json_urls:
+            existing_views.setdefault(eid, view)
+    for eid, view in existing_views.items():
         state.setdefault(eid, view)
-    return existing_views
+    return existing_views, len(existing_views) > json_count
 
 
 def save_state(state):
@@ -252,14 +263,15 @@ def main():
     parser.add_argument("--retry-unknown", action="store_true",
                         help="after manual verification, retry episodes left in submitting")
     retry_unknown = parser.parse_args().retry_unknown
-    if API_BASE_SETTING is not None and not is_http_url(API_BASE):
-        raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host")
+    if API_BASE_SETTING is not None and (
+            not is_http_url(API_BASE) or any(char in API_BASE for char in "<>#")):
+        raise SystemExit("[fatal] invalid TRANSCRIBE_API_BASE: expected an http(s) URL with a valid host and no fragment")
     loaded_state = load_state()
     state = {} if loaded_state is None else loaded_state
     eps = sorted(json.loads(EPISODES.read_text(encoding="utf-8")),
                  key=lambda x: x.get("pubDate", ""))
-    existing_views = merge_existing_views(state, eps)
-    if loaded_state is not None or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
+    existing_views, recovered_from_txt = merge_existing_views(state, eps)
+    if loaded_state is not None or recovered_from_txt or (not VIEW_JSON.exists() and VIEW_TXT.exists()):
         write_outputs(state, existing_views)
     unknown = {eid for eid, record in state.items() if record["status"] == "submitting"}
     if not retry_unknown:
