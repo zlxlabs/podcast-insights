@@ -37,8 +37,7 @@ API_BASE = (os.environ.get("VIEW_API_BASE")
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 VOL_RE = re.compile(r'VOL[._]?\s*0*(\d+)', re.IGNORECASE)
-LEADING_COMMENT = re.compile(r'[\s\ufeff]*<!--.*?-->', re.DOTALL)
-MARKUP_START = re.compile(r'[\s\ufeff]*<[a-zA-Z!?/][^>]*>')
+IGNORABLE_PREFIX = re.compile(r'[\s\ufeff]*(?:<!--.*?-->[\s\ufeff]*)*', re.DOTALL)
 
 
 def vol_num(title, fallback):
@@ -56,6 +55,17 @@ def token_from_url(view_url):
     return view_url.rstrip('/').split('/view/')[-1].split('?')[0]
 
 
+def validate_transcript(body):
+    """解码正文，返回原始文本与拒绝原因（有效时为 None）。"""
+    text = body.decode("utf-8")
+    stripped = text[IGNORABLE_PREFIX.match(text).end():]
+    if stripped.startswith("<") or (not stripped and "<!--" in text):
+        return text, "HTML/XML response is not a transcript"
+    if not stripped:
+        return text, f"len={len(text)} (empty transcript)"
+    return text, None
+
+
 def fetch_calibrated(token, filename):
     url = f"{API_BASE}/view/{urllib.parse.quote(token)}?raw=calibrated"
     with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as r:
@@ -65,14 +75,10 @@ def fetch_calibrated(token, filename):
         content_type = r.headers.get("Content-Type", "").partition(";")[0].strip().lower()
         if content_type != "text/plain":
             raise SystemExit(f"[fatal] {filename}: unexpected content type {content_type!r}")
-        text = r.read().decode("utf-8")
-    if not text.strip():
-        raise SystemExit(f"[fatal] {filename}: code={code} len={len(text)}")
-    start = 0
-    while comment := LEADING_COMMENT.match(text, start):
-        start = comment.end()
-    if MARKUP_START.match(text, start):
-        raise SystemExit(f"[fatal] {filename}: HTML/XML response is not a transcript")
+        body = r.read()
+    text, error = validate_transcript(body)
+    if error is not None:
+        raise SystemExit(f"[fatal] {filename}: code={code} {error}")
     return text
 
 
@@ -111,11 +117,11 @@ def main():
         reuse = False
         if not args.force and same_source and fpath.exists():
             try:
-                local = fpath.read_text(encoding="utf-8")
+                _, error = validate_transcript(fpath.read_bytes())
             except UnicodeDecodeError:
                 pass  # 无效旧稿只有在拿到有效新稿后才替换。
             else:
-                reuse = bool(local.strip())
+                reuse = error is None
 
         if not reuse:
             if not API_BASE:

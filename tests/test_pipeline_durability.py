@@ -137,6 +137,71 @@ def test_aggregate_rejects_item_shrink_at_same_episode_set(project, remaining, o
     assert published[1].read_bytes() != before[1]
 
 
+@pytest.mark.parametrize("prior, current, unverified_vols, verified_vols", [
+    ([(1, 0), (0, 2), (1, 0)], [(0, 1), (2, 0), (0, 1)], [1, 3], [1, 3]),
+    ([(1, 0), (1, 2), (1, 0)], [(1, 1), (1, 0), (1, 1)], [1, 3], []),
+    ([(2, 0), (1, 0), (1, 0)], [(1, 0), (2, 0), (1, 0)], [], [1]),
+], ids=["cross-episode-cancellation", "unverified-increase-only", "verified-decrease-only"])
+def test_aggregate_rejects_cross_episode_quote_cancellation(
+    project, prior, current, unverified_vols, verified_vols,
+):
+    for vol, (verified, unverified) in enumerate(prior, 1):
+        (project / f"transcripts/{vol:03d}_demo.txt").write_text("逐字引文\n", encoding="utf-8")
+        extract(project, vol, quotes=("逐字引文",) * verified + ("复述引文",) * unverified)
+    published = [project / f"recommendations_all.{ext}" for ext in ("json", "md")]
+    first = run(project, "6_aggregate")
+    assert first.returncode == 0, first.stderr
+    before = [p.read_bytes() for p in published]
+    old_stats = json.loads(before[0])["stats"]
+    assert old_stats["quote_unverified"] == sum(unverified for _, unverified in prior)
+    assert old_stats["transcript_unverified_episodes"] == [
+        vol for vol, (_, unverified) in enumerate(prior, 1) if unverified
+    ]
+
+    for vol, (verified, unverified) in enumerate(current, 1):
+        extract(project, vol, quotes=("逐字引文",) * verified + ("复述引文",) * unverified)
+    rejected = run(project, "6_aggregate")
+    assert rejected.returncode != 0, rejected.stdout
+    assert "aggregate_shrink_rejected" in rejected.stderr
+    assert f"quote_unverified_increased_vols={unverified_vols}" in rejected.stderr
+    assert f"quote_verified_decreased_vols={verified_vols}" in rejected.stderr
+    assert [p.read_bytes() for p in published] == before
+
+    allowed = run(project, "6_aggregate", "--allow-shrink")
+    assert allowed.returncode == 0, allowed.stderr
+    result = json.loads(published[0].read_bytes())
+    assert [ep["vol"] for ep in result["episodes"]] == [1, 2, 3]
+    assert result["stats"]["total_items"] == old_stats["total_items"]
+    assert result["stats"]["quote_unverified"] == old_stats["quote_unverified"]
+    assert result["stats"]["transcript_unverified_episodes"] == unverified_vols
+
+
+def test_aggregate_allows_unverified_quote_from_new_episode(project):
+    for vol in (1, 2):
+        (project / f"transcripts/{vol:03d}_demo.txt").write_text("逐字引文\n", encoding="utf-8")
+    extract(project, 1, quotes=("逐字引文",))
+    out_json = project / "recommendations_all.json"
+    first = run(project, "6_aggregate")
+    assert first.returncode == 0, first.stderr
+    baseline = json.loads(out_json.read_bytes())
+    assert [ep["vol"] for ep in baseline["episodes"]] == [1]
+    assert baseline["stats"]["total_items"] == 1
+    assert baseline["stats"]["quote_unverified"] == 0
+
+    extract(project, 2, quotes=("逐字引文", "复述引文"))
+    result = run(project, "6_aggregate")
+    assert result.returncode == 0, result.stderr
+    published = json.loads(out_json.read_bytes())
+    assert [ep["vol"] for ep in published["episodes"]] == [1, 2]
+    assert published["stats"]["total_items"] == 3
+    assert published["stats"]["quote_unverified"] == 1
+    assert published["stats"]["transcript_unverified_episodes"] == [2]
+    assert [(row["vol"], row["quote_unverified"]) for row in published["items"]] == [
+        (1, False), (2, False), (2, True),
+    ]
+    assert b"VOL.002" in (project / "recommendations_all.md").read_bytes()
+
+
 def test_aggregate_preserves_corrupt_publish_but_list_bad_is_read_only(project, published):
     out_json, _ = published
     out_json.write_bytes(out_json.read_bytes()[:-1])
@@ -451,6 +516,12 @@ def test_fetch_refreshes_same_filename_without_matching_source(project, http_tra
                  "HTML/XML response", id="main-503"),
     pytest.param("text/plain", b"\xef\xbb\xbf \n<!-- cached --> <!-- second -->\n<gateway:error />",
                  "HTML/XML response", id="comment-xml-tag"),
+    pytest.param("text/plain", "<故障>503 Service Unavailable</故障>".encode(),
+                 "HTML/XML response", id="non-ascii-xml-tag"),
+    pytest.param("text/plain", b"<!-- 503 Service Unavailable -->",
+                 "HTML/XML response", id="comment-only"),
+    pytest.param("text/plain", b"\xef\xbb\xbf \n<!-- cached -->\n<!-- 503 -->\t",
+                 "HTML/XML response", id="multiple-comments-only"),
     pytest.param("text/plain", b"<!-- comment -->\n<!DOCTYPE html><html>error</html>",
                  "HTML/XML response", id="comment-doctype"),
     pytest.param("text/plain", b"\xef\xbb\xbf \n<!-- cached\nerror -->  <!-- another -->\n<PRE>error</PRE>",
@@ -509,6 +580,42 @@ def test_fetch_repairs_invalid_local_transcript_without_duplicate(project, http_
     assert paths == ["/view/token-1?raw=calibrated"] * 2
     assert set(target.parent.iterdir()) == {target, meta}
     assert target.read_bytes() == fresh
+
+
+@pytest.mark.parametrize("invalid", [
+    pytest.param(b"<main><h1>503 Service Unavailable</h1></main>", id="legacy-html"),
+    pytest.param("<故障>503 Service Unavailable</故障>".encode(), id="legacy-xml"),
+    pytest.param(b"<!-- 503 Service Unavailable -->", id="legacy-comment"),
+])
+def test_fetch_refreshes_legacy_error_page_but_keeps_normalized_transcript(project, http_transcript, invalid):
+    base, payloads, paths = http_transcript
+    stale = project / "transcripts/001_demo.txt"
+    good = project / "transcripts/002_demo.txt"
+    meta = stale.with_name(".transcript_meta.json")
+    # 保留 682b9c0 步骤 3 可写出的旧侧车形状和正文；旧版不会规范空 eid。
+    legacy = {path.name: {"eid": "", "title": f"VOL.{vol} demo",
+                         "view_url": f"https://fixture.invalid/view/token-{vol}"}
+              for vol, path in enumerate((stale, good), 1)}
+    meta.write_bytes(json.dumps(legacy, ensure_ascii=False, indent=2).encode())
+    (project / "episodes/view_urls.json").write_text(json.dumps(list(legacy.values())), encoding="utf-8")
+    raw = "误写：推荐。\n".encode()
+    good.write_bytes(raw)
+    result = run(project, "4_normalize_names", "--apply")
+    assert result.returncode == 0, result.stderr
+    normalized = "规范名：推荐。\n".encode()
+    assert good.read_bytes() == normalized
+    stale.write_bytes(invalid)
+
+    fresh = "已校对的新稿。\n".encode()
+    payloads.extend([("text/plain", fresh), ("text/plain", raw)])
+    result = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert result.returncode == 0, result.stderr
+    assert "saved=1 skipped=1" in result.stdout
+    assert paths == ["/view/token-1?raw=calibrated"]
+    assert stale.read_bytes() == fresh
+    assert good.read_bytes() == normalized
+    assert set(stale.parent.iterdir()) == {stale, good, meta}
+    assert json.loads(meta.read_bytes()) == legacy | {stale.name: legacy[stale.name] | {"eid": None}}
 
 
 @pytest.mark.parametrize("blank", [b"", b" \n"])

@@ -170,20 +170,30 @@ def main():
         ):
             raise SystemExit(f"[fatal] invalid_existing_aggregate_episodes: {out_json}")
         if "--allow-shrink" not in sys.argv:
-            lost = sorted({ep["vol"] for ep in previous["episodes"]} - present.keys())
+            old_vols = {ep["vol"] for ep in previous["episodes"]}
+            lost = sorted(old_vols - present.keys())
             old_rows = previous["items"]
             old_counts = Counter(row["vol"] for row in old_rows)
             new_counts = Counter(row["vol"] for row in rows)
             emptied = sorted((old_counts.keys() & present.keys()) - new_counts.keys())
-            old_unverified = sum(row["quote_unverified"] for row in old_rows)
-            old_verified = len(old_rows) - old_unverified
-            verified = len(rows) - unverified
-            if (lost or emptied or len(rows) < len(old_rows)
-                    or unverified > old_unverified or verified < old_verified):
+            # 只比较既有集号，避免不同集互相抵消或新增集被算作退化。
+            old_unverified_by_vol = Counter(row["vol"] for row in old_rows if row["quote_unverified"])
+            new_unverified_by_vol = Counter(row["vol"] for row in rows if row["quote_unverified"])
+            unverified_increased = sorted(vol for vol in old_vols
+                                          if new_unverified_by_vol[vol] > old_unverified_by_vol[vol])
+            verified_decreased = sorted(vol for vol in old_vols
+                                        if new_counts[vol] - new_unverified_by_vol[vol]
+                                        < old_counts[vol] - old_unverified_by_vol[vol])
+            if lost or emptied or len(rows) < len(old_rows) or unverified_increased or verified_decreased:
+                old_unverified = old_unverified_by_vol.total()
+                old_verified = len(old_rows) - old_unverified
+                new_verified = len(rows) - unverified
                 raise SystemExit(f"[fatal] aggregate_shrink_rejected lost_vols={lost} "
                                  f"emptied_vols={emptied} total_items={len(old_rows)}->{len(rows)} "
                                  f"quote_unverified={old_unverified}->{unverified} "
-                                 f"quote_verified={old_verified}->{verified}; "
+                                 f"quote_verified={old_verified}->{new_verified} "
+                                 f"quote_unverified_increased_vols={unverified_increased} "
+                                 f"quote_verified_decreased_vols={verified_decreased}; "
                                  "use --allow-shrink to publish anyway")
 
     json_text = json.dumps({
