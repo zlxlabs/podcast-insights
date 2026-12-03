@@ -79,7 +79,42 @@ def test_aggregate_preserves_corrupt_publish_but_list_bad_is_read_only(project, 
     assert [p.read_bytes() for p in published] == before
     rejected = run(project, "6_aggregate", "--allow-shrink")
     assert rejected.returncode != 0
-    assert "JSONDecodeError" in rejected.stderr
+    assert "corrupt_existing_aggregate_json" in rejected.stderr
+    assert str(out_json) in rejected.stderr
+    assert [p.read_bytes() for p in published] == before
+
+
+@pytest.mark.parametrize("args", [(), ("--allow-shrink",)], ids=["default", "allow-shrink"])
+def test_aggregate_rejects_empty_existing_json(project, published, args):
+    out_json, _ = published
+    out_json.write_bytes(b"")
+    before = [p.read_bytes() for p in published]
+    extract(project, 3)  # 重新发布会改变 Markdown，而不是写回相同内容。
+
+    rejected = run(project, "6_aggregate", *args)
+
+    assert rejected.returncode != 0, rejected.stdout
+    assert "corrupt_existing_aggregate_json" in rejected.stderr
+    assert str(out_json) in rejected.stderr
+    assert [p.read_bytes() for p in published] == before
+
+
+@pytest.mark.parametrize("invalid, diagnostic", [
+    (b"", "empty transcript"),
+    (b" \n\t", "empty transcript"),
+    (b"\xff", "invalid UTF-8 transcript"),
+])
+def test_aggregate_rejects_invalid_transcript(project, published, invalid, diagnostic):
+    transcript = project / "transcripts/001_demo.txt"
+    transcript.write_bytes(invalid)
+    before = [p.read_bytes() for p in published]
+    extract(project, 3)
+
+    rejected = run(project, "6_aggregate")
+
+    assert rejected.returncode != 0, rejected.stdout
+    assert diagnostic in rejected.stderr and str(transcript) in rejected.stderr
+    assert transcript.read_bytes() == invalid
     assert [p.read_bytes() for p in published] == before
 
 
@@ -135,6 +170,33 @@ def test_fetch_preserves_normalized_transcript_until_forced(project, http_transc
     assert paths == ["/view/token-1?raw=calibrated"] * 2
     assert list(target.parent.iterdir()) == [target]
     assert target.read_bytes() == refreshed
+
+
+def test_fetch_does_not_skip_after_unnumbered_episode_order_shifts(project, http_transcript):
+    base, payloads, paths = http_transcript
+    late, early = "较晚的稿\n".encode(), "补齐的稿\n".encode()
+    payloads.extend([late, early, late])
+    views(project, "较晚节目")
+    initial = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert initial.returncode == 0, initial.stderr
+    old = project / "transcripts/001_较晚节目.txt"
+    assert old.read_bytes() == late
+
+    feed = project / "episodes/view_urls.json"
+    rows = json.loads(feed.read_bytes())
+    rows.insert(0, {"title": "补齐节目", "view_url": "https://fixture.invalid/view/token-early"})
+    feed.write_text(json.dumps(rows), encoding="utf-8")
+    shifted = run(project, "3_fetch_calibrated", VIEW_API_BASE=base)
+    assert shifted.returncode == 0, shifted.stderr
+    assert paths == ["/view/token-1?raw=calibrated", "/view/token-early?raw=calibrated",
+                     "/view/token-1?raw=calibrated"]
+    assert old.read_bytes() == late
+    assert (old.parent / "001_补齐节目.txt").read_bytes() == early
+    assert (old.parent / "002_较晚节目.txt").read_bytes() == late
+
+    reused = run(project, "3_fetch_calibrated")
+    assert reused.returncode == 0, reused.stderr
+    assert "saved=0 skipped=2" in reused.stdout
 
 
 def test_fetch_rejects_collision_before_first_request(project, http_transcript):

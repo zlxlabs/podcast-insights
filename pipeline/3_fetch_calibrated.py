@@ -71,11 +71,16 @@ def main():
 
     saved = skipped = 0
     for num, row in by_vol.items():
-        matches = list(OUT_DIR.glob(f"{num:03d}_*.txt"))
-        if len(matches) > 1:
-            raise SystemExit(f"[fatal] multiple transcripts for {num:03d}")
-        fpath = matches[0] if matches else OUT_DIR / f"{num:03d}_{clean_title(row.get('title', ''))}.txt"
-        if matches and not args.force:
+        title = row.get("title", "")
+        fpath = OUT_DIR / f"{num:03d}_{clean_title(title)}.txt"
+        # 无 VOL 的序号会随列表补齐而漂移，不能据前缀复用其他节目的稿。
+        if VOL_RE.search(title or ""):
+            matches = list(OUT_DIR.glob(f"{num:03d}_*.txt"))
+            if len(matches) > 1:
+                raise SystemExit(f"[fatal] multiple transcripts for {num:03d}")
+            if matches:
+                fpath = matches[0]
+        if fpath.exists() and not args.force:
             try:
                 local = fpath.read_text(encoding="utf-8")
             except UnicodeDecodeError:

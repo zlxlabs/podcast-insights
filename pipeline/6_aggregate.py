@@ -68,7 +68,16 @@ def transcript_path(vol):
 def load_transcript(vol, cache):
     if vol not in cache:
         p = transcript_path(vol)
-        cache[vol] = open(p, encoding="utf-8").read() if p else ""
+        text = ""
+        if p:
+            try:
+                with open(p, encoding="utf-8") as transcript:
+                    text = transcript.read()
+            except UnicodeDecodeError as exc:
+                raise SystemExit(f"[fatal] invalid UTF-8 transcript: {p}: {exc}") from exc
+            if not text.strip():
+                raise SystemExit(f"[fatal] empty transcript: {p}")
+        cache[vol] = text
     return cache[vol]
 
 
@@ -143,8 +152,12 @@ def main():
     episodes = A.build_episodes(present, ep_meta)
 
     out_json = DD / "recommendations_all.json"
-    if out_json.exists() and (previous := out_json.read_text(encoding="utf-8")):
-        old_vols = {ep["vol"] for ep in json.loads(previous)["episodes"]}
+    if out_json.exists():
+        try:
+            previous = json.loads(out_json.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"[fatal] corrupt_existing_aggregate_json: {out_json}: {exc}") from exc
+        old_vols = {ep["vol"] for ep in previous["episodes"]}
         lost = sorted(old_vols - {ep["vol"] for ep in episodes})
         if lost and "--allow-shrink" not in sys.argv:
             raise SystemExit(f"[fatal] aggregate_shrink_rejected lost_vols={lost}; "
