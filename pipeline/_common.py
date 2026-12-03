@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -36,16 +37,24 @@ def load_dotenv() -> None:
         return
     try:
         from dotenv import load_dotenv as _load  # type: ignore
+    except ModuleNotFoundError as exc:
+        if exc.name != "dotenv":
+            raise
+    else:
         _load(env_path)
         return
-    except Exception:
-        pass
     for line in env_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+        key, _, value = re.sub(r"^export\s+", "", line).partition("=")
+        quoted = re.fullmatch(r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*(?:#.*)?""",
+                              value.strip())
+        if quoted:
+            value = quoted[1][1:-1]
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        os.environ.setdefault(key.strip(), value)
 
 
 def podcast_key() -> str:
@@ -53,6 +62,7 @@ def podcast_key() -> str:
 
 
 def load_config(key: str | None = None) -> dict:
+    load_dotenv()
     key = key or podcast_key()
     path = CONFIG_DIR / f"{key}.json"
     if not path.exists():

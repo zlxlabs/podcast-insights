@@ -15,6 +15,7 @@
   PODCAST=feihua python pipeline/6_aggregate.py            # 校验 + 聚合
   PODCAST=feihua python pipeline/6_aggregate.py --list-bad # 只吐缺失/非法集号（逗号分隔，喂回 workflow 的 vols）
   --allow-shrink 允许集数/推荐条数缩水或引文验证退化（不跳过旧 JSON 校验）。
+  所有模式都要求 transcripts/ 中至少有一份在用的编号转录稿。
 """
 from collections import Counter
 import glob
@@ -93,6 +94,9 @@ def quote_hit(quote, text, ntext):
 
 
 def main():
+    if not any(p.is_file() and re.fullmatch(r"[0-9]{3,}_.*\.txt", p.name) for p in TRANS.glob("*.txt")):
+        raise SystemExit(f"[fatal] missing_or_empty_transcripts_dir: {TRANS}")
+
     list_bad = "--list-bad" in sys.argv
     present, missing, invalid = {}, [], []
     for vol in range(1, TOTAL + 1):
